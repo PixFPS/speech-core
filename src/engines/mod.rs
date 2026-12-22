@@ -5,6 +5,7 @@ pub mod whisper;
 use crate::models::{find_spec, is_model_installed, list_custom_ggml_models, model_dir_for, model_primary_path, AsrBackend};
 use crate::types::WordTiming;
 use crate::types::ApiProfile;
+use crate::wordpacks::{Correction, Vocabulary};
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -23,6 +24,8 @@ pub struct TranscriptionOutput {
     pub segments: Vec<AsrSegment>,
     pub detected_language: Option<String>,
     pub model_label: String,
+    /// What the word packs replaced. Filled in by `transcribe_audio`.
+    pub corrections: Vec<Correction>,
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +40,8 @@ pub struct TranscriptionConfig {
     pub cpu_threads: usize,
     pub word_timestamps: bool,
     pub api_profile: Option<ApiProfile>,
+    /// Names and terms to fix in the recognized text.
+    pub vocabulary: Arc<Vocabulary>,
 }
 
 pub const LANGUAGES: &[(&str, &str)] = &[
@@ -80,6 +85,20 @@ pub fn language_label(code: &str) -> &'static str {
 }
 
 pub fn transcribe_audio<F>(
+    audio_16k: &[f32],
+    cfg: &TranscriptionConfig,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<TranscriptionOutput>
+where
+    F: FnMut(f32, &str) + Send,
+{
+    let mut out = recognize(audio_16k, cfg, cancel, on_progress)?;
+    out.corrections = cfg.vocabulary.correct(&mut out.segments);
+    Ok(out)
+}
+
+fn recognize<F>(
     audio_16k: &[f32],
     cfg: &TranscriptionConfig,
     cancel: Arc<AtomicBool>,

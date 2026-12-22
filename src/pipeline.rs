@@ -37,10 +37,17 @@ pub struct TrackOutput {
     pub spans: Vec<SpeakerSpan>,
     pub model_label: String,
     pub detected_language: Option<String>,
+    /// How many words the word packs replaced.
+    pub corrected: usize,
 }
 
 pub fn words_path(dir: &Path, source: &str) -> PathBuf {
     dir.join(format!("{source}.words.json"))
+}
+
+/// What the word packs replaced in a track, so a wrong fix can be traced.
+pub fn corrections_path(dir: &Path, source: &str) -> PathBuf {
+    dir.join(format!("{source}.corrections.json"))
 }
 
 /// Where a track's speaker embeddings are cached for regrouping.
@@ -110,6 +117,10 @@ pub fn process_track(
         .collect();
     std::fs::write(words_path(dir, source), serde_json::to_vec(&words)?)?;
 
+    if !out.corrections.is_empty() {
+        std::fs::write(corrections_path(dir, source), serde_json::to_vec_pretty(&out.corrections)?)?;
+    }
+
     let mut voices = Vec::new();
     let diarized = if words.is_empty() { None } else { diarized };
     let flag_all = opts.identify && diarized.is_none();
@@ -147,6 +158,7 @@ pub fn process_track(
         spans: voices,
         model_label: out.model_label,
         detected_language: out.detected_language,
+        corrected: out.corrections.len(),
     })
 }
 
@@ -216,6 +228,7 @@ fn pipeline_baseline() -> Result<()> {
         cpu_threads: crate::compute::default_threads(),
         word_timestamps: true,
         api_profile: None,
+        vocabulary: Default::default(),
     };
     for separation in [Separation::Fast, Separation::Detailed] {
         let dir = out.join(format!("{separation:?}").to_lowercase());

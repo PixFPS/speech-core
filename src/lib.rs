@@ -15,3 +15,4 @@ pub mod pipeline;
 pub mod profiles;
 pub mod separation;
 pub mod types;
+pub mod wordpacks;

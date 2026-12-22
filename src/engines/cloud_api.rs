@@ -190,6 +190,7 @@ where
         segments: all_segments,
         detected_language: detected_lang,
         model_label: format!("{} ({})", profile.name, profile.model),
+        corrections: Vec::new(),
     })
 }
 
@@ -288,7 +289,7 @@ fn transcribe_with_mock(
     let cfg = TranscriptionConfig {
         backend: crate::models::AsrBackend::OpenAiApi, model_id: String::new(), language: "en".into(),
         translate: false, initial_prompt: String::new(), use_vad: false, use_gpu: false, cpu_threads: 1,
-        word_timestamps: true, api_profile: None,
+        word_timestamps: true, api_profile: None, vocabulary: Default::default(),
     };
     let audio = vec![0.0; seconds * TARGET_SAMPLE_RATE as usize];
     let out = transcribe_openai_compatible(&audio, &profile, &cfg, Arc::default(), &mut |_: f32, _: &str| {});

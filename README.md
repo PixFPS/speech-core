@@ -43,13 +43,14 @@ cargo test --release --locked
 | `profiles` | `VoiceEncoder`, `best_match` and `voice_sample` for enrolled voice profiles. |
 | `audio` | Decoding to 16 kHz mono through Symphonia or FFmpeg, WAV output and voice activity detection. |
 | `compute` | GPU and CPU settings, thread budget and ONNX sessions that fall back from CUDA to DirectML to CPU. |
+| `wordpacks` | Word packs: JSON lists of names and terms that correct the text after recognition, for every engine. The format is described in [Verbatim's README](https://github.com/PixFPS/Verbatim#word-packs). |
 | `features` | Mel filter banks and speaker embedding features. |
 | `models` | The model catalog, model folder, hash-checked downloads and install hints. |
 | `types` | `TranscriptRow`, `WordTiming` and `ApiProfile`. |
 
 ## Files written per track
 
-`process_track` writes three files to the output folder, named after the track's source name: `<source>.words.json`, `<source>.diarize_cache.json` and `<source>.overlap.json`. `regroup_track` reads the first two. Keep them with the session to regroup later.
+`process_track` writes three files to the output folder, named after the track's source name: `<source>.words.json`, `<source>.diarize_cache.json` and `<source>.overlap.json`. `regroup_track` reads the first two. Keep them with the session to regroup later. When word packs change anything, the replacements are listed in `<source>.corrections.json`.
 
 ## Features
 

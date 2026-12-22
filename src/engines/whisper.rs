@@ -218,6 +218,7 @@ where
         segments: all_segments,
         detected_language: detected_lang,
         model_label,
+        corrections: Vec::new(),
     })
 }
 

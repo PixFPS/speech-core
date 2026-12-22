@@ -87,6 +87,7 @@ where
         segments,
         detected_language: Some("en".to_string()),
         model_label: model_name.to_string(),
+        corrections: Vec::new(),
     })
 }
 
@@ -226,6 +227,7 @@ where
             segments: Vec::new(),
             detected_language: Some("en".to_string()),
             model_label: model_name.to_string(),
+            corrections: Vec::new(),
         });
     }
 
@@ -459,6 +461,7 @@ where
         segments,
         detected_language: Some("en".to_string()),
         model_label: model_name.to_string(),
+        corrections: Vec::new(),
     })
 }
 

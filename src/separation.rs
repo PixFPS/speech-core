@@ -349,6 +349,7 @@ fn detailed_local_audio() -> Result<()> {
         cpu_threads: crate::compute::default_threads(),
         word_timestamps: true,
         api_profile: None,
+        vocabulary: Default::default(),
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let (spans, _) =
@@ -383,6 +384,7 @@ fn parakeet_local_audio() -> Result<()> {
         cpu_threads: crate::compute::default_threads(),
         word_timestamps: true,
         api_profile: None,
+        vocabulary: Default::default(),
     };
     let out = transcribe_audio(&audio, &cfg, Arc::new(AtomicBool::new(false)), |_, _| {})?;
     assert!(!out.segments.is_empty());
