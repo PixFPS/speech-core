@@ -1,0 +1,40 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install the verified Vulkan SDK
+        shell: pwsh
+        run: |
+          $url = 'https://sdk.lunarg.com/sdk/download/1.4.370.0/windows/vulkansdk-windows-X64-1.4.370.0.exe'
+          $file = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileName($url))
+          Invoke-WebRequest $url -OutFile $file
+          if ((Get-FileHash $file).Hash -ne '05B984F7279C82B5E4CEE9DB326ADE1F759230FA07A37F5F1F486F158F3A4102') { throw 'Installer hash mismatch' }
+          $p = Start-Process $file -ArgumentList 'install --accept-licenses --default-answer --confirm-command' -WindowStyle Hidden -Wait -PassThru
+          if ($p.ExitCode) { throw 'Tool installation failed' }
+
+      - name: Test the engine
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $env:VULKAN_SDK = 'C:\VulkanSDK\1.4.370.0'
+          $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
+          $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
+          $env:CMAKE_GENERATOR = 'Ninja'
+          cargo test --release --locked
+          if ($LASTEXITCODE) { throw 'Tests failed' }

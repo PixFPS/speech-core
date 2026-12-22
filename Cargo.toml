@@ -1,0 +1,37 @@
+[package]
+name = "speech-core"
+version = "0.1.0"
+edition = "2021"
+license = "0BSD"
+repository = "https://github.com/PixFPS/speech-core"
+description = "App-neutral speech engine: decoding, VAD, ASR, speaker diarization and voice separation on GPU or CPU"
+
+[features]
+default = ["vulkan"]
+# whisper.cpp on the GPU through Vulkan. Apps forward their own `vulkan` feature here.
+vulkan = ["whisper-rs/vulkan"]
+
+[dependencies]
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+ort = { version = "=2.0.0-rc.15", features = ["download-binaries"] }
+ndarray = "0.17"
+rustfft = "6.2"
+symphonia = { version = "0.5", features = ["all"] }
+hound = "3.5"
+whisper-rs = "0.16"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
+ring = "0.17"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+
+[target.'cfg(windows)'.dependencies]
+ort = { version = "=2.0.0-rc.15", features = ["cuda", "directml"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

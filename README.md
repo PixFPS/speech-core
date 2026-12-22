@@ -1,0 +1,71 @@
+# speech-core
+
+A speech engine for Windows apps, written in Rust. It turns recordings into timed text and tells the speakers apart, on the GPU or CPU, without sending audio anywhere unless you choose an API.
+
+[Verbatim](https://github.com/PixFPS/Verbatim) is built on it. The engine is developed there, and this repository holds the same source on its own.
+
+## Use it
+
+~~~toml
+[dependencies]
+speech-core = { git = "https://github.com/PixFPS/speech-core" }
+~~~
+
+Copy this repository's [`.cargo`](.cargo) folder into your project. It patches a whisper.cpp shader that fails to compile with Vulkan and keeps your PC's own CPU instructions out of the build, so the app also runs on other PCs.
+
+At startup, tell the engine where models live and how to install a missing one:
+
+~~~rust
+speech_core::models::set_models_dir(models_folder);
+speech_core::models::set_install_hint(|name| format!("Download {name} from Settings"));
+~~~
+
+Then run a recording through `speech_core::pipeline::process_track`, or call the modules below for something narrower.
+
+## Build and test
+
+You need Windows, Rust MSVC, Visual Studio Build Tools with C++, CMake, Ninja, LLVM and the Vulkan SDK. Run this from a Visual Studio developer shell:
+
+~~~powershell
+$env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
+$env:CMAKE_GENERATOR = 'Ninja'
+cargo test --release --locked
+~~~
+
+## Modules
+
+| Module | Contents |
+|---|---|
+| `pipeline` | `process_track` transcribes one track, groups its voices and, in Detailed mode, separates overlap. `regroup_track` rebuilds the groups for a new speaker count from the saved words and embeddings, without transcribing again. |
+| `engines` | Whisper (whisper.cpp, Vulkan), Moonshine and Parakeet (ONNX), and OpenAI-compatible APIs, behind `transcribe_audio`. |
+| `diarize` | Pyannote segmentation, WeSpeaker embeddings, clustering and the speaker cache. |
+| `separation` | SepFormer separation of two-voice overlap and the word merge. |
+| `profiles` | `VoiceEncoder`, `best_match` and `voice_sample` for enrolled voice profiles. |
+| `audio` | Decoding to 16 kHz mono through Symphonia or FFmpeg, WAV output and voice activity detection. |
+| `compute` | GPU and CPU settings, thread budget and ONNX sessions that fall back from CUDA to DirectML to CPU. |
+| `features` | Mel filter banks and speaker embedding features. |
+| `models` | The model catalog, model folder, hash-checked downloads and install hints. |
+| `types` | `TranscriptRow`, `WordTiming` and `ApiProfile`. |
+
+## Files written per track
+
+`process_track` writes three files to the output folder, named after the track's source name: `<source>.words.json`, `<source>.diarize_cache.json` and `<source>.overlap.json`. `regroup_track` reads the first two. Keep them with the session to regroup later.
+
+## Features
+
+`vulkan` (default) builds Whisper with Vulkan. Apps forward it as `vulkan = ["speech-core/vulkan"]`. On Windows, ONNX models use CUDA when the NVIDIA GPU Pack is installed, then DirectML, then the CPU.
+
+## Comparing results across changes
+
+An ignored test writes Fast and Detailed results for a local recording, so an engine change can be compared with the rows from before it. It uses Distil-Whisper Large v3 and the speaker models from `SPEECH_MODELS_DIR`.
+
+~~~powershell
+$env:SPEECH_MODELS_DIR = "$env:LOCALAPPDATA\verbatim\Verbatim\data\models"
+$env:VERBATIM_TEST_WAV = 'D:\clip.wav'
+$env:VERBATIM_BASELINE_OUT = 'D:\baseline\after'
+cargo test --release pipeline_baseline -- --ignored
+~~~
+
+## License
+
+[0BSD](LICENSE). Models are downloaded separately and have their own licenses.

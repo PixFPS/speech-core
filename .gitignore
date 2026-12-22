@@ -1,0 +1,16 @@
+/target/
+*.log
+.env
+.env.*
+
+# Models, recordings and results from local tests
+/models/
+*.onnx
+*.bin
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.mp4
+*.mkv
+*.json
