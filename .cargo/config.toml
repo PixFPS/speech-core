@@ -1,3 +1,7 @@
+# Your own settings, never committed. ../pin.ps1 -Local uses it to build with the other
+# repositories' folders instead of the pinned commits.
+include = [{ path = "local.toml", optional = true }]
+
 [env]
 # whisper-rs-sys passes CMAKE_* variables to its private CMake build.
 "CMAKE_PROJECT_whisper.cpp_INCLUDE" = { value = ".cargo/whisper-vulkan.cmake", relative = true }

@@ -1,5 +1,6 @@
 pub mod download;
 pub mod gpu_pack;
+pub(crate) mod part_file;
 pub use gpu_pack::NVIDIA_PACK_ID;
 
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,7 @@ impl ModelCategory {
         match self {
             ModelCategory::GpuAcceleration => "GPU Acceleration",
             ModelCategory::WhisperGgml => "Whisper (GGML · GPU/CPU)",
-            ModelCategory::OnnxAsr => "ONNX ASR (Moonshine / Parakeet)",
+            ModelCategory::OnnxAsr => "Moonshine and Parakeet",
             ModelCategory::Diarization => "Speaker Identification",
             ModelCategory::Vad => "Voice Activity Detection",
             ModelCategory::MediaTools => "Video Support",
@@ -44,8 +45,8 @@ impl AsrBackend {
     pub fn label(&self) -> &'static str {
         match self {
             AsrBackend::WhisperCpp => "Whisper.cpp (Local GPU/CPU)",
-            AsrBackend::MoonshineOnnx => "Moonshine (Local ONNX)",
-            AsrBackend::ParakeetOnnx => "NVIDIA Parakeet TDT (Local ONNX)",
+            AsrBackend::MoonshineOnnx => "Moonshine (Local)",
+            AsrBackend::ParakeetOnnx => "NVIDIA Parakeet TDT (Local)",
             AsrBackend::OpenAiApi => "OpenAI / Groq / Custom API",
         }
     }
@@ -315,11 +316,11 @@ pub fn catalog() -> Vec<ModelSpec> {
         // --- Multi-Model ONNX ASR: Moonshine & NVIDIA Parakeet ---
         ModelSpec {
             id: "moonshine-tiny",
-            name: "Moonshine Tiny (INT8 ONNX)",
+            name: "Moonshine Tiny",
             category: ModelCategory::OnnxAsr,
             backend: Some(AsrBackend::MoonshineOnnx),
             size_mb: 55,
-            description: "Ultra-low-latency variable-length English ASR designed for real-time live speech.",
+            description: "Very quick English speech recognition, made for live speech.",
             languages: "English",
             speed_hint: "5x Faster Than Whisper",
             files: &[
@@ -350,11 +351,11 @@ pub fn catalog() -> Vec<ModelSpec> {
         },
         ModelSpec {
             id: "moonshine-base",
-            name: "Moonshine Base (INT8 ONNX)",
+            name: "Moonshine Base",
             category: ModelCategory::OnnxAsr,
             backend: Some(AsrBackend::MoonshineOnnx),
             size_mb: 112,
-            description: "Higher accuracy Moonshine INT8 ONNX model with variable-length windowing.",
+            description: "The larger Moonshine model. More accurate than Tiny.",
             languages: "English",
             speed_hint: "Very Fast",
             files: &[
@@ -385,11 +386,11 @@ pub fn catalog() -> Vec<ModelSpec> {
         },
         ModelSpec {
             id: "parakeet-tdt-0.6b-v2",
-            name: "NVIDIA Parakeet TDT 0.6B v2 (FP16 CUDA)",
+            name: "NVIDIA Parakeet TDT 0.6B v2",
             category: ModelCategory::OnnxAsr,
             backend: Some(AsrBackend::ParakeetOnnx),
             size_mb: 1410,
-            description: "State-of-the-art English FastConformer-TDT ASR with punctuation, word timestamps, and FP16 CUDA acceleration.",
+            description: "State-of-the-art English speech recognition with punctuation and word timestamps. Fast on NVIDIA graphics cards.",
             languages: "English",
             speed_hint: "Blazing Fast · SOTA English",
             files: &[
@@ -418,9 +419,9 @@ pub fn catalog() -> Vec<ModelSpec> {
             category: ModelCategory::Diarization,
             backend: None,
             size_mb: 430,
-            description: "NVIDIA Nemotron 3 Diarization (up to 8 speakers, 10 ms resolution) plus Pyannote/WeSpeaker fallback for fixed-count regrouping.",
+            description: "Finds out who speaks when, with up to 8 speakers. Other models in it are used when you set the number of speakers.",
             languages: "Language Agnostic",
-            speed_hint: "Local ONNX models (CUDA)",
+            speed_hint: "Runs on this PC",
             files: &[
                 ModelFileSpec {
                     relative_path: "nemotron-3-diarization/model.onnx",
@@ -456,7 +457,7 @@ pub fn catalog() -> Vec<ModelSpec> {
             size_mb: 106,
             description: "Optional. Isolate overlapping voices for separate transcription in Detailed mode.",
             languages: "Language Agnostic",
-            speed_hint: "Local ONNX model",
+            speed_hint: "Runs on this PC",
             files: &[ModelFileSpec {
                 relative_path: "diarize/sepformer.onnx",
                 url: "https://huggingface.co/codebucketsolutions/sepformer-whamr16k-onnx/resolve/main/sepformer.onnx",
@@ -473,7 +474,7 @@ pub fn catalog() -> Vec<ModelSpec> {
             category: ModelCategory::MediaTools,
             backend: None,
             size_mb: 114,
-            description: "Needed for Opus, AC3, E-AC3 and DTS audio, and for AVI and WMV files. Most MP4 and MKV files work without it. Also shows each track's title and bitrate.",
+            description: "Needed for Opus, AC3, E-AC3 and DTS audio, and for AVI, WMV and TS files. Most MP4 and MKV files work without it. Also shows each track's title and bitrate.",
             languages: "Any",
             speed_hint: "One-time download",
             files: &[ModelFileSpec {
@@ -492,7 +493,7 @@ pub fn catalog() -> Vec<ModelSpec> {
             category: ModelCategory::GpuAcceleration,
             backend: None,
             size_mb: gpu_pack::DOWNLOAD_MB,
-            description: "Runs Parakeet, Moonshine and speaker detection on CUDA instead of DirectML. ONNX Runtime's CUDA provider plus NVIDIA cuBLAS 13 and cuDNN 9, fetched from NVIDIA under NVIDIA's license. 1.2 GB on disk.",
+            description: "Finds out who speaks faster in recordings over 20 minutes, if the number of speakers isn't set. Includes libraries fetched from NVIDIA under NVIDIA's license. 1.2 GB on disk.",
             languages: "Any",
             speed_hint: "NVIDIA RTX 20 / GTX 16 or newer",
             files: &[ModelFileSpec {
@@ -511,7 +512,7 @@ pub fn catalog() -> Vec<ModelSpec> {
             category: ModelCategory::Vad,
             backend: None,
             size_mb: 2,
-            description: "Neural Voice Activity Detection to trim silence and prevent Whisper hallucinations.",
+            description: "Finds the speech in a recording, so silence is skipped and Whisper makes up fewer words.",
             languages: "Language Agnostic",
             speed_hint: "Tiny · Instant",
             files: &[ModelFileSpec {

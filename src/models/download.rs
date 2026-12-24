@@ -1,12 +1,17 @@
+use crate::http::{self, Kind, Problem};
+use crate::models::part_file::PartFile;
 use crate::models::{find_spec, model_file_present, models_dir, ModelSpec, FFMPEG_ID, REQUIRED_MODEL_IDS};
 use anyhow::{anyhow, Context, Result};
+use reqwest::blocking::Client;
+use reqwest::header::{HeaderMap, HeaderValue, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
+use reqwest::StatusCode;
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct DownloadProgress {
@@ -96,7 +101,7 @@ fn setup_skips_installed_packs_and_keeps_the_chosen_model() {
 pub fn download_model<F>(
     spec: &ModelSpec,
     cancel: Arc<AtomicBool>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<()>
 where
     F: FnMut(DownloadProgress),
@@ -104,125 +109,149 @@ where
     if spec.id == crate::models::NVIDIA_PACK_ID {
         return crate::models::gpu_pack::install(cancel, on_progress);
     }
-    let client = reqwest::blocking::Client::builder()
+    let client = crate::http::client_builder()
         .user_agent(concat!("speech-core/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
-        .connect_timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(30))
         // A blocking client's timeout limits each read, not the whole download, so
-        // this only ends a stalled connection (and lets Cancel take effect) sooner.
-        .timeout(std::time::Duration::from_secs(60))
+        // this only ends a stalled connection.
+        .timeout(Duration::from_secs(60))
         .build()?;
+    // A cancel can surface as another error, so name it once here.
+    download_with(&client, spec, &cancel, on_progress).map_err(|e| if cancel.load(Ordering::Relaxed) { anyhow!("Download canceled") } else { e })
+}
 
+fn download_with<F>(client: &Client, spec: &ModelSpec, cancel: &AtomicBool, mut on_progress: F) -> Result<()>
+where
+    F: FnMut(DownloadProgress),
+{
     let root = models_dir();
     let total_files = spec.files.len();
 
     for (idx, file_spec) in spec.files.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(anyhow!("Download canceled"));
-        }
-
         let target = root.join(file_spec.relative_path);
-        if model_file_present(&target) {
+        // An archive is never kept, so one that is here comes from an unfinished setup.
+        if spec.archive_extract_dir.is_none() && model_file_present(&target) {
             continue;
         }
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).context("Could not create the models folder")?;
         }
 
-        let tmp = target.with_extension("part");
-        let mut resp = client
-            .get(file_spec.url)
-            .send()
-            .with_context(|| format!("Failed to request {}", file_spec.url))?;
-
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "Server returned HTTP {} for {}",
-                resp.status(),
-                file_spec.url
-            ));
-        }
-
-        let total_bytes = resp.content_length();
         let started = Instant::now();
-        // Any failure (cancel, dropped connection, full disk, bad hash) removes the
-        // partial file, so a large failed download doesn't stay in the models folder.
-        let fetched = (|| -> Result<u64> {
-            let mut out = File::create(&tmp)?;
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut downloaded: u64 = 0;
-            let mut last_emit = Instant::now();
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(anyhow!("Download canceled"));
-                }
-                let n = resp.read(&mut buf).context("The download was interrupted")?;
-                if n == 0 {
-                    break;
-                }
-                out.write_all(&buf[..n]).context("Could not write the model file")?;
-                downloaded += n as u64;
-
-                if last_emit.elapsed().as_millis() >= 120 {
-                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                    let speed = (downloaded as f64 / (1024.0 * 1024.0)) / elapsed;
-                    on_progress(DownloadProgress {
-                        model_id: spec.id.to_string(),
-                        file_index: idx + 1,
-                        file_count: total_files,
-                        bytes_done: downloaded,
-                        bytes_total: total_bytes,
-                        speed_mb_s: speed,
-                    });
-                    last_emit = Instant::now();
-                }
-            }
-            out.sync_all().context("Could not write the model file")?;
-            drop(out);
-            if downloaded <= 1024 || total_bytes.is_some_and(|len| len != downloaded) {
-                return Err(anyhow!("Incomplete model download"));
-            }
-            if let Some((_, expected)) = PINNED.iter().find(|(path, _)| *path == file_spec.relative_path) {
-                verify_sha256(&tmp, expected)?;
-            }
-            fs::rename(&tmp, &target)?;
-            Ok(downloaded)
-        })();
-        let downloaded = match fetched {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
-        };
-
-        let elapsed = started.elapsed().as_secs_f64().max(0.001);
-        on_progress(DownloadProgress {
+        let mut last_emit = Instant::now();
+        let mut part = PartFile::create(&target).context(WRITE)?;
+        let progress = |bytes_done: u64, bytes_total| DownloadProgress {
             model_id: spec.id.to_string(),
             file_index: idx + 1,
             file_count: total_files,
-            bytes_done: downloaded,
-            bytes_total: Some(downloaded),
-            speed_mb_s: (downloaded as f64 / (1024.0 * 1024.0)) / elapsed,
-        });
-    }
-
-    if let Some(dir) = spec.archive_extract_dir {
-        for file_spec in spec.files {
-            let archive = root.join(file_spec.relative_path);
-            if let Some(expected) = spec.archive_sha256 {
-                if let Err(e) = verify_sha256(&archive, expected) {
-                    let _ = fs::remove_file(&archive);
-                    return Err(e);
-                }
+            bytes_done,
+            bytes_total,
+            speed_mb_s: (bytes_done as f64 / (1024.0 * 1024.0)) / started.elapsed().as_secs_f64().max(0.001),
+        };
+        let total_bytes = fetch(client, file_spec.url, &mut part, cancel, |done, total| {
+            if last_emit.elapsed().as_millis() >= 120 {
+                on_progress(progress(done, total));
+                last_emit = Instant::now();
             }
-            let unpacked = extract_named_files(&archive, &root.join(dir), spec.archive_files);
-            let _ = fs::remove_file(&archive);
-            unpacked?;
+        })?;
+        let downloaded = part.size();
+        if downloaded <= 1024 || total_bytes.is_some_and(|len| len != downloaded) {
+            return Err(anyhow!("Incomplete model download"));
         }
+        let pin = PINNED.iter().find(|(path, _)| *path == file_spec.relative_path).map(|(_, hash)| *hash);
+        part.check(pin.or(spec.archive_sha256))?;
+        if let Some(dir) = spec.archive_extract_dir {
+            // Unpacked while nobody else can change the checked archive, which then goes.
+            extract_named_files(part.path(), &root.join(dir), spec.archive_files)?;
+            let _ = fs::remove_file(&target);
+        } else {
+            part.install(&target)?;
+        }
+        on_progress(progress(downloaded, Some(downloaded)));
     }
-
     Ok(())
+}
+
+/// How often a download may fail without getting further.
+const TRIES: u32 = 5;
+
+/// Which file the server sent: its mark for this version of it, and its size.
+type Version = (HeaderValue, u64);
+
+/// Fetches the file and returns its size, if the server says. After a lost connection it goes on
+/// where it stopped.
+fn fetch(client: &Client, url: &str, part: &mut PartFile, cancel: &AtomicBool, mut on_data: impl FnMut(u64, Option<u64>)) -> Result<Option<u64>> {
+    let (mut version, mut failed, mut reached) = (None, 0, 0);
+    loop {
+        let error = match fetch_rest(client, url, part, &mut version, cancel, &mut on_data) {
+            Err(e) if e.downcast_ref::<Problem>().is_some_and(|p| p.kind == Kind::Passing) => e,
+            done => return done,
+        };
+        if part.size() > reached + (1 << 20) {
+            (failed, reached) = (0, part.size());
+        }
+        failed += 1;
+        if failed == TRIES {
+            return Err(error);
+        }
+        tracing::warn!("{error:#}. Going on at {} bytes", part.size());
+        http::pause(Duration::from_secs(1 << (failed - 1)), cancel);
+    }
+}
+
+/// Fetches what is still missing. Another try can help if the error is a [`Kind::Passing`] one.
+fn fetch_rest(
+    client: &Client,
+    url: &str,
+    part: &mut PartFile,
+    version: &mut Option<Version>,
+    cancel: &AtomicBool,
+    on_data: &mut impl FnMut(u64, Option<u64>),
+) -> Result<Option<u64>> {
+    let from = part.size();
+    let rest = version.clone().filter(|_| from > 0);
+    let mut request = client.get(url);
+    if let Some((mark, _)) = &rest {
+        // The server sends the whole file if it is another one by now.
+        request = request.header(RANGE, format!("bytes={from}-")).header(IF_RANGE, mark);
+    }
+    // Something has arrived before, so a connection is possible.
+    let lost = |p: Problem| if from > 0 && p.kind == Kind::Unreachable { Problem { kind: Kind::Passing, ..p } } else { p };
+    let mut reply = http::send(request, cancel).map_err(lost)?;
+    let fits = rest.as_ref().is_some_and(|rest| reply.status == StatusCode::PARTIAL_CONTENT && continues(&reply.headers, from, rest));
+    if !fits && (reply.status == StatusCode::RANGE_NOT_SATISFIABLE || reply.status == StatusCode::PARTIAL_CONTENT) && rest.is_some() {
+        *version = None;
+        part.restart().context(WRITE)?;
+        return Err(Problem { kind: Kind::Passing, text: "The file on the server changed during the download".into() }.into());
+    }
+    reply = reply.ok()?;
+    if !fits {
+        part.restart().context(WRITE)?;
+        *version = mark(&reply.headers).zip(reply.length);
+    }
+    let total = if fits { rest.map(|(_, total)| total) } else { reply.length };
+    loop {
+        // Whatever broke off here may work the next time, also a server that fell silent.
+        let next = reply.next(cancel).map_err(|p| if p.kind == Kind::Canceled { p } else { Problem { kind: Kind::Passing, ..p } })?;
+        let Some(data) = next else { return Ok(total) };
+        part.write_all(&data).context(WRITE)?;
+        on_data(part.size(), total);
+    }
+}
+
+const WRITE: &str = "Could not write the model file";
+
+/// What tells this version of a file from another one.
+fn mark(headers: &HeaderMap) -> Option<HeaderValue> {
+    let exact = headers.get(ETAG).filter(|tag| tag.as_bytes().starts_with(b"\""));
+    exact.or(headers.get(LAST_MODIFIED)).cloned()
+}
+
+/// Whether the answer is the rest of the same file, from exactly there on.
+fn continues(headers: &HeaderMap, from: u64, (known, total): &Version) -> bool {
+    let range = headers.get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    range.starts_with(&format!("bytes {from}-")) && range.ends_with(&format!("/{total}")) && mark(headers).is_none_or(|mark| mark == *known)
 }
 
 /// Downloads real files, so run on request:
@@ -278,23 +307,12 @@ fn failed_downloads_leave_no_partial_files() -> Result<()> {
     Ok(())
 }
 
+pub fn sha256_of(source: &mut impl std::io::Read) -> std::io::Result<String> {
+    super::part_file::hash(source).map(|(hash, _)| hash)
+}
+
 pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<()> {
-    let mut file = File::open(path)?;
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        ctx.update(&buf[..n]);
-    }
-    let actual: String = ctx
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let actual = sha256_of(&mut File::open(path)?)?;
     if !actual.eq_ignore_ascii_case(expected_hex) {
         return Err(anyhow!("Downloaded file failed its SHA-256 check and was deleted"));
     }
@@ -304,54 +322,32 @@ pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<()> {
 /// Unpacks only entries whose file name is in `keep`, flattened into `dest`.
 /// Using the bare file name means archive paths can never escape `dest`.
 fn extract_named_files(archive: &Path, dest: &Path, keep: &[&str]) -> Result<()> {
-    let unpacked = unpack_named_files(archive, dest, keep);
-    if unpacked.is_err() {
-        // Any failure, including a bad entry midway, leaves nothing that looks installed.
-        for name in keep {
-            let _ = fs::remove_file(dest.join(name));
-        }
-    }
-    unpacked
-}
-
-fn unpack_named_files(archive: &Path, dest: &Path, keep: &[&str]) -> Result<()> {
-    let mut zip = zip::ZipArchive::new(File::open(archive)?)
-        .with_context(|| format!("Could not open {}", archive.display()))?;
+    let mut zip = zip::ZipArchive::new(File::open(archive)?).context("Could not open the downloaded archive")?;
     fs::create_dir_all(dest)?;
-    let mut found = std::collections::HashSet::new();
-    // A failed or incomplete unpack must not leave tools that look installed.
-    let clean_up = || {
-        for name in keep {
-            let _ = fs::remove_file(dest.join(name));
-        }
-    };
+    // Nothing gets its real name until everything is there, so a failed or incomplete
+    // unpack leaves no tools that look installed, and any older ones stay.
+    let mut unpacked: Vec<(&str, PartFile)> = Vec::new();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
         if entry.is_dir() {
             continue;
         }
-        let Some(name) = entry.name()?.rsplit('/').next().map(str::to_string) else {
+        let Some(name) = entry.name()?.rsplit('/').next().and_then(|name| keep.iter().find(|k| **k == name)) else {
             continue;
         };
-        if !keep.contains(&name.as_str()) || found.contains(&name) {
+        if unpacked.iter().any(|(found, _)| found == name) {
             continue;
         }
-        let target = dest.join(&name);
-        let tmp = target.with_extension("part");
-        let written = File::create(&tmp).and_then(|mut out| {
-            std::io::copy(&mut entry, &mut out)?;
-            out.sync_all()
-        });
-        if let Err(e) = written.and_then(|_| fs::rename(&tmp, &target)) {
-            let _ = fs::remove_file(&tmp);
-            clean_up();
-            return Err(e).with_context(|| format!("Could not unpack {name}"));
-        }
-        found.insert(name);
+        let mut part = PartFile::create(&dest.join(name)).with_context(|| format!("Could not unpack {name}"))?;
+        std::io::copy(&mut entry, &mut part).with_context(|| format!("Could not unpack {name}"))?;
+        part.check(None)?;
+        unpacked.push((name, part));
     }
-    if found.len() != keep.len() {
-        clean_up();
+    if unpacked.len() != keep.len() {
         return Err(anyhow!("The downloaded archive is missing expected files"));
+    }
+    for (name, part) in unpacked {
+        part.install(&dest.join(name))?;
     }
     Ok(())
 }
@@ -390,3 +386,7 @@ fn incomplete_archives_leave_nothing_that_looks_installed() -> Result<()> {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "download_tests.rs"]
+mod download_tests;

@@ -145,7 +145,7 @@ pub fn refine(
         let base = batch * 32;
         for (i, region) in chunk.iter().enumerate() {
             ensure!(!cancel.load(Ordering::Relaxed), "Canceled");
-            let device = if net.uses_gpu() { "DirectML" } else { "CPU" };
+            let device = net.backend();
             progress(
                 (base as f32 + i as f32 * 0.5) / total as f32,
                 &format!("Separating voices · {device} · {}/{total}", base + i + 1),

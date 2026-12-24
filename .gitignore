@@ -14,3 +14,4 @@
 *.mp4
 *.mkv
 *.json
+/.cargo/local.toml

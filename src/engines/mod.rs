@@ -142,7 +142,7 @@ where
             let profile = cfg
                 .api_profile
                 .as_ref()
-                .ok_or_else(|| anyhow!("No API profile configured in Settings"))?;
+                .ok_or_else(|| anyhow!("No API profile is chosen. Choose one in Settings"))?;
             cloud_api::transcribe_openai_compatible(audio_16k, profile, cfg, cancel, &mut on_progress)
         }
     }
@@ -172,3 +172,6 @@ fn resolve_whisper_model_path(model_id: &str) -> Result<PathBuf> {
     }
     Err(anyhow!("Whisper model '{}' not found", model_id))
 }
+
+#[cfg(test)]
+mod measure_tests;

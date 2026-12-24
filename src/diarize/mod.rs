@@ -2,7 +2,7 @@ pub mod nemotron;
 
 use crate::features::{build_mel_filterbank, compute_kaldi_fbank_80, dot, l2_normalize};
 use crate::models::{create_ort_session, resolve_diarization_models};
-use crate::types::{TranscriptRow, WordTiming};
+use crate::types::{push_word, TranscriptRow, WordTiming};
 use anyhow::{anyhow, Result};
 
 /// The segmentation model heard no speech at all, so there are no voices to group.
@@ -47,6 +47,14 @@ pub struct DiarizeCache {
     pub speakers_per_frame: Vec<u8>,
     pub chunk_speaker_pairs: Vec<(usize, usize)>,
     pub embeddings: Vec<Vec<f32>>,
+    /// The speaker model that made the embeddings. Those of different models can't be compared.
+    #[serde(default = "first_voice_model")]
+    pub model: String,
+}
+
+/// What made the embeddings of all files that don't say it. Stays, whatever the model is by now.
+fn first_voice_model() -> String {
+    "wespeaker-resnet34".into()
 }
 
 impl DiarizeCache {
@@ -67,7 +75,7 @@ impl DiarizeCache {
     /// Saves the cache for later regrouping, unless there is nothing to reuse.
     pub fn save(&self, path: &std::path::Path) -> Result<()> {
         if !self.embeddings.is_empty() {
-            std::fs::write(path, serde_json::to_vec(self)?)?;
+            crate::safe_file::write(path, &serde_json::to_vec(self)?)?;
         }
         Ok(())
     }
@@ -111,6 +119,7 @@ where
                 speakers_per_frame: Vec::new(),
                 chunk_speaker_pairs: Vec::new(),
                 embeddings: Vec::new(),
+                model: crate::profiles::VOICE_MODEL.into(),
             };
             return Ok((spans, empty_cache));
         }
@@ -118,14 +127,14 @@ where
 
     let (seg_path, emb_path) = resolve_diarization_models().ok_or_else(|| {
         anyhow!(
-            "Speaker diarization models not found. {}.",
+            "Speaker Identification is not installed. {}.",
             crate::models::install_hint("Speaker Diarization Pack")
         )
     })?;
 
-    let timing = std::env::var_os("COMMS_TIMING").is_some();
+    let timing = std::env::var_os("SPEECH_TIMING").is_some();
     let t_d0 = std::time::Instant::now();
-    on_progress(0.02, "Loading Pyannote segmentation model...");
+    on_progress(0.02, "Loading the voice models...");
     // Pyannote Segmentation 3.0 is a 6 MB BiLSTM model; DirectML pays ~1.9s shader-compile
     // overhead and executes recurrent layers slowly compared to multi-threaded CPU.
     let seg_threads = crate::compute::max_threads().min(16).max(threads);
@@ -187,14 +196,14 @@ where
 
     for b_start in (0..num_chunks).step_by(batch_size) {
         if cancel.load(Ordering::Relaxed) {
-            return Err(anyhow!("Diarization canceled"));
+            return Err(anyhow!("Speaker Identification was canceled"));
         }
         let b_end = (b_start + batch_size).min(num_chunks);
         let b_len = b_end - b_start;
         let pct = 0.05 + 0.40 * (b_start as f32 / num_chunks.max(1) as f32);
         on_progress(
             pct,
-            &format!("Segmenting voices ({}/{})...", b_end, num_chunks),
+            &format!("Finding voices ({}/{})...", b_end, num_chunks),
         );
 
         let mut flat = Vec::with_capacity(b_len * window_size);
@@ -277,7 +286,7 @@ where
     let mut work_items: Vec<(usize, usize, Vec<f32>)> = Vec::new();
     for ci in 0..num_chunks {
         if cancel.load(Ordering::Relaxed) {
-            return Err(anyhow!("Diarization canceled"));
+            return Err(anyhow!("Speaker Identification was canceled"));
         }
         let sample_offset = ci * window_shift;
         for si in 0..num_local_speakers {
@@ -353,7 +362,7 @@ where
                 let mut local = Vec::with_capacity(slice.len());
                 for (ci, si, seg_audio) in slice {
                     if cancel_ref.load(Ordering::Relaxed) {
-                        return Err(anyhow!("Diarization canceled"));
+                        return Err(anyhow!("Speaker Identification was canceled"));
                     }
                     let fbank = compute_kaldi_fbank_80(seg_audio, mel_ref, fft_ref);
                     if fbank.nrows() < 10 {
@@ -396,6 +405,7 @@ where
         speakers_per_frame,
         chunk_speaker_pairs,
         embeddings,
+        model: crate::profiles::VOICE_MODEL.into(),
     };
 
     let t_emb_run = t_emb_run0.elapsed();
@@ -636,9 +646,7 @@ pub fn group_words_with_speakers(
         };
 
         let can_merge = if let Some(last) = rows.last() {
-            let ends_sentence = last.text.ends_with('.')
-                || last.text.ends_with('?')
-                || last.text.ends_with('!');
+            let ends_sentence = last.text.ends_with(['.', '?', '!', '。', '？', '！']);
             last.speaker == speaker_key
                 && a - last.end < 0.85
                 && a - last.start < 14.0
@@ -650,11 +658,13 @@ pub fn group_words_with_speakers(
         if can_merge {
             let last = rows.last_mut().unwrap();
             last.end = last.end.max(b);
-            let attach_no_space = t.starts_with(['\'', '\u{2019}', '-', ',', '.', '!', '?', ';', ':']);
-            if !attach_no_space {
-                last.text.push(' ');
+            // Words come from text split at its spaces, so ".5", ".NET" and "'em" keep theirs.
+            // Only an API that lists punctuation and endings as words of their own needs none.
+            if matches!(t, "," | "." | "!" | "?" | ";" | ":" | "'s" | "\u{2019}s") {
+                last.text.push_str(t);
+            } else {
+                push_word(&mut last.text, &w.text);
             }
-            last.text.push_str(t);
             last.needs_review = last.needs_review || uncertain;
             last.words.push(w.clone());
         } else {
@@ -934,6 +944,7 @@ fn sustained_overlap_keeps_a_brief_second_voice() -> Result<()> {
         speakers_per_frame: vec![1; 50],
         chunk_speaker_pairs: (0..5).map(|i| (i, 0)).collect(),
         embeddings: vec![vec![1.0, 0.0]; 5],
+        model: crate::profiles::VOICE_MODEL.into(),
     };
     cache.chunk_speaker_pairs.push((4, 1));
     cache.embeddings.push(vec![0.0, 1.0]);
@@ -962,6 +973,43 @@ fn replay_voice_cache() -> Result<()> {
     }
     assert!(!voices.is_empty());
     Ok(())
+}
+
+#[test]
+fn grouping_keeps_the_spaces_between_words() {
+    let at = |t: f64, s: &str| WordTiming { start: t, end: t + 0.2, text: s.into(), probability: None };
+    let mut bad = vec![];
+    for text in ["tell 'em now", "back in the '90s", "just 'cause", "it costs .5 percent", "it is -5 outside", "I use .NET daily"] {
+        let words: Vec<_> = text.split(' ').enumerate().map(|(i, w)| at(i as f64 * 0.3, w)).collect();
+        let rows = group_words_with_speakers(&words, "audio", None, 0);
+        if rows[0].text != text { bad.push((text, rows[0].text.clone())); }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn every_word_is_kept_once_with_a_speaker_who_is_talking() {
+    let at = |t: f64, s: &str| WordTiming { start: t, end: t + 0.2, text: s.into(), probability: None };
+    let mut seed: u64 = 0xDEAD_BEEF_1234_5677;
+    let mut next = move |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
+    for case in 0..20_000 {
+        let mut spans: Vec<SpeakerSpan> = (0..next(8)).map(|_| {
+            let s = next(300) as f64 / 10.0;
+            SpeakerSpan { start: s, end: s + 0.2 + next(100) as f64 / 10.0, speaker: next(4) }
+        }).collect();
+        spans.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let mut t = 0.0;
+        let words: Vec<_> = (0..next(40)).map(|i| { t += next(15) as f64 / 10.0; at(t, &format!("w{i}")) }).collect();
+        let rows = group_words_with_speakers(&words, "audio", Some(&spans), 0);
+        let got: Vec<_> = rows.iter().flat_map(|r| &r.words).map(|w| w.text.clone()).collect();
+        assert_eq!(got, words.iter().map(|w| w.text.clone()).collect::<Vec<_>>(), "case {case}");
+        for r in &rows {
+            for w in &r.words {
+                let talking: Vec<_> = spans.iter().filter(|s| s.start + 1e-6 < w.end && s.end > w.start + 1e-6).map(|s| s.speaker).collect();
+                assert!(talking.is_empty() || talking.contains(&r.speaker), "case {case}: {w:?} given to {} but {talking:?} talk; {spans:?}", r.speaker);
+            }
+        }
+    }
 }
 
 /// Both voices cover the whole word when they talk over each other. The same call must

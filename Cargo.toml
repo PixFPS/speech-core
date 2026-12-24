@@ -19,17 +19,25 @@ tracing = "0.1"
 ort = { version = "=2.0.0-rc.15", features = ["download-binaries"] }
 ndarray = "0.17"
 rustfft = "6.2"
-symphonia = { version = "0.5", features = ["all"] }
+symphonia = { version = "0.6", features = ["all"] }
 hound = "3.5"
 whisper-rs = "0.16"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "multipart", "rustls-no-provider", "socks"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+rustls-native-certs = "0.8"
 zip = { version = "9.10", default-features = false, features = ["deflate"] }
 ring = "0.17"
 uuid = { version = "1.11", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
 
 [target.'cfg(windows)'.dependencies]
-ort = { version = "=2.0.0-rc.15", features = ["cuda", "directml"] }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+memchr = "2.8"
+ort = { version = "=2.0.0-rc.15", features = ["download-binaries", "cuda", "directml"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [profile.release]
 opt-level = 3

@@ -1,14 +1,14 @@
 //! Optional NVIDIA GPU pack.
 //!
-//! ONNX models (Parakeet, Moonshine, Nemotron 3, Pyannote, WeSpeaker) run on CUDA
+//! Parakeet, Nemotron 3 and the voice separation run on CUDA
 //! when ONNX Runtime's CUDA provider and NVIDIA's cuBLAS 13 and cuDNN 9 libraries
-//! are present, and on DirectML otherwise. Those files are about 1.2 GB, so they
+//! are present. Otherwise see `compute::Session`. Those files are about 1.2 GB, so they
 //! are not part of the installer.
 //!
 //! The NVIDIA libraries come straight from NVIDIA's redistributable archives. Only
 //! the DLLs are fetched, with HTTP range requests, which roughly halves the
 //! download. The ONNX Runtime provider (MIT) comes from this project's GitHub
-//! release. Every file is pinned by SHA-256 and written under a `.part` name until
+//! release. Every file is pinned by SHA-256 and written under a name of its own until
 //! it has been checked.
 //!
 //! ONNX Runtime loads its providers from the folder of the executable that links
@@ -16,6 +16,9 @@
 //! stay in the model folder and are found through `PATH`.
 use super::download::DownloadProgress;
 use super::models_dir;
+use super::part_file::PartFile;
+use crate::http::{Kind, Problem};
+use crate::safe_file;
 use anyhow::{anyhow, bail, Context, Result};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -125,7 +128,7 @@ fn place_providers(pack: &Path, exe_dir: &Path) -> Result<()> {
                 }
                 // Listed before it exists, so a copy that stops halfway is still cleaned up.
                 ours.push(name);
-                if let Err(e) = fs::write(exe_dir.join(PLACED_MARKER), ours.join("\n")) {
+                if let Err(e) = safe_file::write(&exe_dir.join(PLACED_MARKER), ours.join("\n").as_bytes()) {
                     if replacing {
                         let _ = fs::rename(&aside, &dst);
                     }
@@ -158,7 +161,7 @@ fn remove_placed(exe_dir: &Path) {
     if left.is_empty() {
         let _ = fs::remove_file(marker);
     } else {
-        let _ = fs::write(marker, left.join("\n"));
+        let _ = safe_file::write(&marker, left.join("\n").as_bytes());
     }
 }
 
@@ -166,6 +169,56 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Cleared once detection finds no NVIDIA GPU, or one the pack doesn't support.
 static GPU_FITS: AtomicBool = AtomicBool::new(true);
+
+/// Memory in MB that nothing uses right now on the NVIDIA GPU, or on the fullest one of
+/// several. 0 when it can't be read. A game or another AI app can hold most of it.
+pub fn free_memory_mb() -> u64 {
+    #[cfg(windows)]
+    return unsafe { read_free_memory() }.unwrap_or(0);
+    #[cfg(not(windows))]
+    0
+}
+
+#[cfg(windows)]
+unsafe fn read_free_memory() -> Option<u64> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    #[repr(C)]
+    #[derive(Default)]
+    struct Memory { total: u64, free: u64, used: u64 }
+    type Plain = unsafe extern "C" fn() -> i32;
+    type GetCount = unsafe extern "C" fn(*mut u32) -> i32;
+    type GetHandle = unsafe extern "C" fn(u32, *mut *mut std::ffi::c_void) -> i32;
+    type GetMemory = unsafe extern "C" fn(*mut std::ffi::c_void, *mut Memory) -> i32;
+    let name: Vec<u16> = "nvml.dll".encode_utf16().chain([0]).collect();
+    let lib = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if lib.is_null() {
+        return None;
+    }
+    macro_rules! sym {
+        ($n:literal, $t:ty) => {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(GetProcAddress(lib, concat!($n, "\0").as_ptr())?)
+        };
+    }
+    let init = sym!("nvmlInit_v2", Plain);
+    let shutdown = sym!("nvmlShutdown", Plain);
+    let get_count = sym!("nvmlDeviceGetCount_v2", GetCount);
+    let get_handle = sym!("nvmlDeviceGetHandleByIndex_v2", GetHandle);
+    let get_memory = sym!("nvmlDeviceGetMemoryInfo", GetMemory);
+    if init() != 0 {
+        return None;
+    }
+    let mut count = 0;
+    let known = get_count(&mut count) == 0;
+    let free = (0..if known { count } else { 0 })
+        .map(|index| {
+            let (mut device, mut memory) = (std::ptr::null_mut(), Memory::default());
+            let read = get_handle(index, &mut device) == 0 && get_memory(device, &mut memory) == 0;
+            if read { memory.free >> 20 } else { 0 }
+        })
+        .min();
+    shutdown();
+    free
+}
 
 /// The pack was in place at the last [`activate`] and the GPU can use it, so ONNX
 /// models run on CUDA.
@@ -191,7 +244,7 @@ pub fn activate() -> Result<()> {
 }
 
 /// Adds the pack folder to this process's `PATH` so the CUDA provider finds cuBLAS
-/// and cuDNN. Without the pack, falls back to Ollama's CUDA 13 runtime if present.
+/// and cuDNN. Without the pack, an app falls back to Ollama's CUDA 13 runtime if present.
 pub fn add_runtime_to_path() {
     #[cfg(windows)]
     {
@@ -200,7 +253,7 @@ pub fn add_runtime_to_path() {
         let dir = if is_installed() {
             pack_dir()
         } else {
-            match std::env::var_os("LOCALAPPDATA") {
+            match std::env::var_os("LOCALAPPDATA").filter(|_| crate::this_pc::is_the_app()) {
                 Some(local) => PathBuf::from(local).join(r"Programs\Ollama\lib\ollama\cuda_v13"),
                 None => return,
             }
@@ -251,9 +304,9 @@ fn remove_files(dir: &Path) -> Result<()> {
             _ => return Ok(()),
         }
     }
-    fs::write(removal_marker(dir), "Verbatim deletes this pack at its next start.\n")
+    safe_file::write(&removal_marker(dir), b"The app deletes this pack at its next start.\n")
         .context("Could not delete the NVIDIA GPU Pack")?;
-    bail!("The NVIDIA GPU Pack is in use. Verbatim deletes it the next time it starts.")
+    bail!("The NVIDIA GPU Pack is in use. It will be deleted the next time the app starts.")
 }
 
 /// Finishes a deletion that had to wait for the libraries to be unloaded.
@@ -295,11 +348,6 @@ struct RangeReader {
 
 const CHUNK: u64 = 8 << 20;
 
-/// Not `ErrorKind::Interrupted`: `read_exact` retries that forever.
-fn canceled() -> io::Error {
-    io::Error::other("Download canceled")
-}
-
 fn parse_total(content_range: &str) -> Option<u64> {
     // "bytes 0-0/1300282963"
     content_range.rsplit('/').next()?.trim().parse().ok()
@@ -311,14 +359,8 @@ fn reads_total_from_content_range() {
     assert_eq!(parse_total("bytes 0-0/*"), None);
 }
 
-enum Part {
-    /// The headers, with the whole file's size.
-    Head(Option<u64>),
-    Data(Vec<u8>),
-}
-
-/// Fetches one range on its own thread, so a server that stops answering can't hold
-/// up Cancel. The abandoned request ends at the client's timeout.
+/// Fetches one range and returns the whole file's size. A server that stops answering
+/// can't hold up Cancel.
 fn get_range(
     client: &reqwest::blocking::Client,
     url: &'static str,
@@ -326,84 +368,61 @@ fn get_range(
     cancel: &AtomicBool,
     mut on_data: impl FnMut(&[u8]),
 ) -> io::Result<Option<u64>> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<Part>>(16);
-    let client = client.clone();
-    std::thread::Builder::new().name("gpu-pack-download".into()).spawn(move || {
-        let fetch = || -> io::Result<()> {
-            let mut resp = client
-                .get(url)
-                .header(reqwest::header::RANGE, format!("bytes={from}-{to}"))
-                .send()
-                .map_err(|_| io::Error::other(format!("Could not reach {url}")))?;
-            if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                let file = url.rsplit('/').next().unwrap_or(url);
-                return Err(io::Error::other(format!("The server answered \"{}\" for {file}", resp.status())));
-            }
-            let total = resp.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(parse_total);
-            let mut part = Part::Head(total);
-            let mut buf = [0u8; 64 * 1024];
-            // Sending fails once the download was canceled.
-            while tx.send(Ok(part)).is_ok() {
-                match resp.read(&mut buf)? {
-                    0 => break,
-                    n => part = Part::Data(buf[..n].to_vec()),
-                }
-            }
-            Ok(())
-        };
-        if let Err(e) = fetch() {
-            let _ = tx.send(Err(e));
-        }
-    })?;
-    let mut total = None;
+    let request = client.get(url).header(reqwest::header::RANGE, format!("bytes={from}-{to}"));
+    let mut reply = crate::http::send(request, cancel).map_err(io::Error::other)?; // Not `Interrupted`: `read_exact` retries that forever.
+    if reply.status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(io::Error::other(reply.refusal()));
+    }
+    // More than was asked for would only fill the memory.
+    let mut left = to - from + 1;
+    let too_much = || io::Error::other("The server sent more than was asked for");
+    if reply.length.is_some_and(|length| length > left) {
+        return Err(too_much());
+    }
+    while let Some(data) = reply.next(cancel).map_err(io::Error::other)? {
+        left = left.checked_sub(data.len() as u64).ok_or_else(too_much)?;
+        on_data(&data);
+    }
+    Ok(reply.headers.get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(parse_total))
+}
+
+/// Tries up to four times, waiting a little longer each time, while `again` says that it can help.
+fn retry<T>(cancel: &AtomicBool, again: impl Fn(&io::Error) -> bool, mut what: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut attempt = 1;
     loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(canceled());
-        }
-        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
-            Ok(Ok(Part::Head(size))) => total = size,
-            Ok(Ok(Part::Data(data))) => on_data(&data),
-            Ok(Err(e)) => return Err(e),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(total),
+        match what() {
+            Err(e) if attempt < 4 && !cancel.load(Ordering::Relaxed) && again(&e) => {
+                crate::http::pause(std::time::Duration::from_secs(attempt), cancel);
+                attempt += 1;
+            }
+            result => return result,
         }
     }
 }
 
 impl RangeReader {
     fn open(client: reqwest::blocking::Client, url: &'static str, cancel: Arc<AtomicBool>, fetched: Arc<AtomicU64>) -> Result<Self> {
-        let len = get_range(&client, url, (0, 0), &cancel, |_| {})?.ok_or_else(|| anyhow!("{url} did not report its size"))?;
+        // No connection at all is said at once.
+        let passing = |e: &io::Error| e.get_ref().and_then(|e| e.downcast_ref::<Problem>()).is_some_and(|p| p.kind == Kind::Passing);
+        let len = retry(&cancel, passing, || get_range(&client, url, (0, 0), &cancel, |_| {}))?.ok_or_else(|| anyhow!("{url} did not report its size"))?;
         Ok(Self { client, url, len, pos: 0, buf: Vec::new(), buf_start: 0, cancel, fetched })
     }
 
     fn fill(&mut self, at: u64) -> io::Result<()> {
         let end = (at + CHUNK).min(self.len) - 1;
-        let mut last_err = None;
-        for attempt in 0..4 {
-            // Wait a little longer before each retry, in steps short enough for Cancel.
-            for _ in 0..attempt * 10 {
-                if self.cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
+        let data = retry(&self.cancel, |_| true, || {
             let mut data = Vec::with_capacity((end - at + 1) as usize);
-            let result = get_range(&self.client, self.url, (at, end), &self.cancel, |part| {
+            get_range(&self.client, self.url, (at, end), &self.cancel, |part| {
                 data.extend_from_slice(part);
                 self.fetched.fetch_add(part.len() as u64, Ordering::Relaxed);
-            });
-            match result {
-                Ok(_) if data.len() as u64 == end - at + 1 => {
-                    self.buf = data;
-                    self.buf_start = at;
-                    return Ok(());
-                }
-                Ok(_) => last_err = Some(io::Error::other("The server sent a short range")),
-                Err(e) if self.cancel.load(Ordering::Relaxed) => return Err(e),
-                Err(e) => last_err = Some(e),
+            })?;
+            if data.len() as u64 != end - at + 1 {
+                return Err(io::Error::other("The server sent a short range"));
             }
-        }
-        Err(last_err.unwrap_or_else(|| io::Error::other("Download failed")))
+            Ok(data)
+        })?;
+        (self.buf, self.buf_start) = (data, at);
+        Ok(())
     }
 }
 
@@ -439,10 +458,6 @@ impl Seek for RangeReader {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// Takes provider DLLs already beside the app instead of downloading them again,
 /// but only byte-for-byte copies of the pinned files.
 fn reuse_providers(exe_dir: &Path, pack: &Path) {
@@ -452,14 +467,12 @@ fn reuse_providers(exe_dir: &Path, pack: &Path) {
         if right_size(&dst) || !right_size(&src) {
             continue;
         }
-        let Ok(bytes) = fs::read(&src) else { continue };
-        if hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()) != f.sha256 {
-            continue;
-        }
-        let tmp = dst.with_extension("part");
-        if fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &dst)).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
+        let _ = (|| -> Result<()> {
+            let mut part = PartFile::create(&dst)?;
+            io::copy(&mut File::open(&src)?, &mut part)?;
+            part.check(Some(f.sha256))?;
+            part.install(&dst)
+        })();
     }
 }
 
@@ -493,7 +506,7 @@ where
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e).context("Could not keep the NVIDIA GPU Pack"),
         _ => {}
     }
-    let client = reqwest::blocking::Client::builder()
+    let client = crate::http::client_builder()
         .user_agent(concat!("speech-core/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .connect_timeout(std::time::Duration::from_secs(30))
@@ -553,33 +566,19 @@ where
             index += 1;
             emit(index, true, &mut on_progress);
             let target = dir.join(f.name);
-            let tmp = target.with_extension("part");
-            let written = (|| -> Result<()> {
-                let mut entry = zip.by_name(f.member).map_err(|e| member_error(e, f))?;
-                let mut out = File::create(&tmp)?;
-                let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-                let mut buf = vec![0u8; 256 * 1024];
-                loop {
-                    let n = entry.read(&mut buf).context("The download was interrupted")?;
-                    if n == 0 {
-                        break;
-                    }
-                    ctx.update(&buf[..n]);
-                    out.write_all(&buf[..n]).context("Could not write the GPU pack")?;
-                    emit(index, false, &mut on_progress);
+            let mut entry = zip.by_name(f.member).map_err(|e| member_error(e, f))?;
+            let mut part = PartFile::create(&target).context("Could not write the GPU pack")?;
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                let n = entry.read(&mut buf).context("The download was interrupted")?;
+                if n == 0 {
+                    break;
                 }
-                out.sync_all()?;
-                drop(out);
-                if hex(ctx.finish().as_ref()) != f.sha256 {
-                    bail!("{} failed its SHA-256 check and was deleted", f.name);
-                }
-                fs::rename(&tmp, &target)?;
-                Ok(())
-            })();
-            if let Err(e) = written {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
+                part.write_all(&buf[..n]).context("Could not write the GPU pack")?;
+                emit(index, false, &mut on_progress);
             }
+            part.check(Some(f.sha256)).with_context(|| format!("Could not install {}", f.name))?;
+            part.install(&target)?;
         }
     }
     emit(count, true, &mut on_progress);
@@ -609,9 +608,9 @@ impl NvidiaGpu {
 
     pub fn unsupported_reason(&self) -> Option<String> {
         if self.compute < (7, 5) {
-            Some(format!("{} is older than CUDA 13 supports (RTX 20 / GTX 16 or newer).", self.name))
+            Some(format!("{} is older than the NVIDIA GPU Pack supports (RTX 20 / GTX 16 or newer).", self.name))
         } else if self.driver_cuda < 13000 {
-            Some("Update the NVIDIA driver to version 580 or newer to use CUDA.".into())
+            Some("Update the NVIDIA driver to version 580 or newer to use the NVIDIA GPU Pack.".into())
         } else {
             None
         }
@@ -643,18 +642,27 @@ fn an_installed_pack_is_not_active_on_a_gpu_that_cannot_use_it() {
     assert_eq!(active, [false, false, true]);
 }
 
+/// Loads a library that belongs to Windows or a driver. A bare name would also be searched in
+/// the current folder, which is wherever the opened file lies.
+#[cfg(windows)]
+fn load_system_library(name: &str) -> windows_sys::Win32::Foundation::HMODULE {
+    use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // Safety: `name` ends with a zero and outlives the call.
+    unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
+}
+
 fn find_nvidia_gpu() -> Option<NvidiaGpu> {
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
         type GetVersion = unsafe extern "system" fn(*mut i32) -> i32;
         type Init = unsafe extern "system" fn(u32) -> i32;
         type DeviceGet = unsafe extern "system" fn(*mut i32, i32) -> i32;
         type GetCount = unsafe extern "system" fn(*mut i32) -> i32;
         type GetName = unsafe extern "system" fn(*mut u8, i32, i32) -> i32;
         type GetAttr = unsafe extern "system" fn(*mut i32, i32, i32) -> i32;
-        let name: Vec<u16> = "nvcuda.dll".encode_utf16().chain([0]).collect();
-        let lib = LoadLibraryW(name.as_ptr());
+        let lib = load_system_library("nvcuda.dll");
         if lib.is_null() {
             return None;
         }
@@ -764,7 +772,7 @@ fn providers_are_copied_beside_the_app_with_a_marker() -> Result<()> {
 #[test]
 #[ignore]
 fn gpu_pack_archives_match_pins() -> Result<()> {
-    let client = reqwest::blocking::Client::builder().https_only(true).build()?;
+    let client = crate::http::client_builder().https_only(true).build()?;
     for url in [PROVIDERS_URL, CUBLAS_URL, CUDNN_URL] {
         let reader = RangeReader::open(client.clone(), url, Arc::default(), Arc::default())?;
         let mut zip = zip::ZipArchive::new(reader)?;
@@ -797,7 +805,7 @@ fn canceling_while_the_archive_opens_ends_the_download() {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let reader = RangeReader {
-            client: reqwest::blocking::Client::new(),
+            client: crate::http::client_builder().build().unwrap(),
             url: CUBLAS_URL,
             len: 1000,
             pos: 0,
@@ -811,7 +819,7 @@ fn canceling_while_the_archive_opens_ends_the_download() {
     assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
 }
 
-/// Once CUDA has run, its DLLs stay loaded until Verbatim exits.
+/// Once CUDA has run, its DLLs stay loaded until the app exits.
 #[cfg(windows)]
 #[test]
 fn a_pack_in_use_stays_whole_and_is_deleted_at_the_next_start() -> Result<()> {
@@ -915,7 +923,7 @@ fn cancel_does_not_wait_for_a_stalled_server() -> Result<()> {
         let (tx, rx) = std::sync::mpsc::channel();
         let flag = cancel.clone();
         std::thread::spawn(move || {
-            let client = reqwest::blocking::Client::new();
+            let client = crate::http::client_builder().build().unwrap();
             let result = RangeReader::open(client, url, flag, Arc::default()).and_then(|mut r| Ok(r.read(&mut [0u8; 10])?));
             let _ = tx.send(result.is_err());
         });
@@ -979,4 +987,56 @@ fn a_dropped_connection_is_not_reported_as_a_missing_file() -> Result<()> {
     let dropped = message(&mut zip, "bin/a.dll", "a.dll").unwrap_err();
     assert!(dropped.contains("503") && !dropped.contains("missing"), "{dropped}");
     Ok(())
+}
+
+/// `find_nvidia_gpu` runs at every start. Without an NVIDIA driver its library isn't in System32.
+/// This looks for one System32 doesn't hold on any PC.
+#[cfg(windows)]
+#[test]
+#[ignore = "changes the current folder: run alone"]
+fn a_dll_beside_a_double_clicked_file_is_not_loaded() {
+    let folder = crate::test_server::tempdir("dll");
+    std::fs::copy(std::env::var("SystemRoot").unwrap() + r"\System32\version.dll", folder.join("nvcuda_absent.dll")).unwrap();
+    let before = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&folder).unwrap();
+    let lib = load_system_library("nvcuda_absent.dll");
+    std::env::set_current_dir(before).unwrap();
+    assert!(lib.is_null(), "loaded nvcuda_absent.dll from the current folder");
+    assert!(!load_system_library("version.dll").is_null(), "System32 is still searched");
+}
+
+/// A server that answers a range with more than was asked for.
+#[test]
+fn a_range_that_never_ends_is_cut_off() {
+    use std::io::{Read as _, Write as _};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url: &'static str = Box::leak(format!("http://{}/pack.whl", server.local_addr().unwrap()).into_boxed_str());
+    std::thread::spawn(move || {
+        let (mut c, _) = server.accept().unwrap();
+        let _ = c.read(&mut [0; 4096]);
+        // No length: the answer lasts as long as the connection.
+        let _ = write!(c, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1023/2000000\r\nConnection: close\r\n\r\n");
+        let block = vec![7u8; 1 << 20];
+        for _ in 0..300 { if c.write_all(&block).is_err() { return; } }
+    });
+    let mut got = 0u64;
+    let client = crate::http::client_builder().build().unwrap();
+    let _ = get_range(&client, url, (0, 1023), &AtomicBool::new(false), |d| got += d.len() as u64);
+    assert!(got <= CHUNK, "1 KB was asked for, {} MB were kept in memory", got >> 20);
+}
+
+/// Every later part of the pack is tried four times. The very first request, for the size, only once,
+/// so one busy answer ends the whole install.
+#[test]
+fn one_busy_answer_at_the_start_does_not_end_the_install() {
+    use std::io::Write;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url: &'static str = Box::leak(format!("http://{}/pack.zip", server.local_addr().unwrap()).into_boxed_str());
+    std::thread::spawn(move || for (n, mut stream) in server.incoming().flatten().enumerate() {
+        crate::test_server::read_head(&mut stream);
+        let _ = if n == 0 { write!(stream, "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") }
+            else { write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1000\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx") };
+    });
+    let opened = RangeReader::open(crate::http::client_builder().build().unwrap(), url, Arc::default(), Arc::default());
+    assert!(opened.is_ok(), "{:#}", opened.err().unwrap());
 }

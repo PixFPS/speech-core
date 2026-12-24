@@ -2,16 +2,16 @@
 
 A speech engine for Windows apps, written in Rust. It turns recordings into timed text and tells the speakers apart, on the GPU or CPU, without sending audio anywhere unless you choose an API.
 
-[Verbatim](https://github.com/PixFPS/Verbatim) is built on it. The engine is developed there, and this repository holds the same source on its own.
+[Verbatim](https://github.com/PixFPS/Verbatim) is built on it. The engine is developed here, and each Verbatim version pins one exact commit of it.
 
 ## Use it
 
 ~~~toml
 [dependencies]
-speech-core = { git = "https://github.com/PixFPS/speech-core" }
+speech-core = { git = "https://github.com/PixFPS/speech-core", rev = "<full commit>" }
 ~~~
 
-Copy this repository's [`.cargo`](.cargo) folder into your project. It patches a whisper.cpp shader that fails to compile with Vulkan and keeps your PC's own CPU instructions out of the build, so the app also runs on other PCs.
+Pin a commit, because `main` changes without notice. Copy this repository's [`.cargo`](.cargo) folder into your project. It patches a whisper.cpp shader that fails to compile with Vulkan and keeps your PC's own CPU instructions out of the build, so the app also runs on other PCs.
 
 At startup, tell the engine where models live and how to install a missing one:
 
@@ -32,6 +32,10 @@ $env:CMAKE_GENERATOR = 'Ninja'
 cargo test --release --locked
 ~~~
 
+In a deeply nested folder, Whisper's build can pass Windows' 260 character path limit. If it stops with "cannot find the path specified", set `CARGO_TARGET_DIR` to a short folder.
+
+Before pushing, run `./check-public.ps1`. It looks for private paths, keys and recordings among the tracked files and in everything not pushed yet.
+
 ## Modules
 
 | Module | Contents |
@@ -42,10 +46,11 @@ cargo test --release --locked
 | `separation` | SepFormer separation of two-voice overlap and the word merge. |
 | `profiles` | `VoiceEncoder`, `best_match` and `voice_sample` for enrolled voice profiles. |
 | `audio` | Decoding to 16 kHz mono through Symphonia or FFmpeg, WAV output and voice activity detection. |
-| `compute` | GPU and CPU settings, thread budget and ONNX sessions that fall back from CUDA to DirectML to CPU. |
+| `compute` | GPU and CPU settings, thread budget and ONNX sessions that fall back to CPU and remember what a graphics card can't run or gets wrong (`graphics-card.json` in the model folder). |
 | `wordpacks` | Word packs: JSON lists of names and terms that correct the text after recognition, for every engine. The format is described in [Verbatim's README](https://github.com/PixFPS/Verbatim#word-packs). |
 | `features` | Mel filter banks and speaker embedding features. |
 | `models` | The model catalog, model folder, hash-checked downloads and install hints. |
+| `http` | `client_builder`, the one setup for every download and API call. Clients made directly with `reqwest` panic, because it is built without a default TLS provider. |
 | `types` | `TranscriptRow`, `WordTiming` and `ApiProfile`. |
 
 ## Files written per track
@@ -54,7 +59,7 @@ cargo test --release --locked
 
 ## Features
 
-`vulkan` (default) builds Whisper with Vulkan. Apps forward it as `vulkan = ["speech-core/vulkan"]`. On Windows, ONNX models use CUDA when the NVIDIA GPU Pack is installed, then DirectML, then the CPU.
+`vulkan` (default) builds Whisper with Vulkan. Apps forward it as `vulkan = ["speech-core/vulkan"]`. On Windows, Parakeet and voice separation use DirectML when available. Speaker identification uses the GPU only with the NVIDIA pack, and Moonshine always runs on the CPU, because that is faster.
 
 ## Comparing results across changes
 

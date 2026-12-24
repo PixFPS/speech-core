@@ -51,7 +51,7 @@ pub fn detect_speech_chunks(
         }];
     }
 
-    merge_into_asr_chunks(&raw_spans, audio.len(), max_chunk_secs)
+    merge_into_asr_chunks(&raw_spans, audio, max_chunk_secs)
 }
 
 fn run_silero_vad(
@@ -87,13 +87,34 @@ fn run_silero_vad(
             }
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        let mut all = Vec::new();
-        for part in parts {
-            all.extend(part?);
-        }
-        return Ok(all);
+        let pad = (speech_pad_ms as f64 / 1000.0 * TARGET_SAMPLE_RATE as f64) as usize;
+        return Ok(join_parts(parts.into_iter().collect::<anyhow::Result<_>>()?, seg_len, pad, audio.len()));
     }
     run_silero_vad_single(audio, model_path, min_silence_ms, speech_pad_ms)
+}
+
+/// Speech doesn't stop where one worker's part ends. What goes on in the next part is one piece,
+/// and what begins or ends right there gets its room on the other side.
+fn join_parts(parts: Vec<Vec<SpeechChunk>>, part_len: usize, pad: usize, total: usize) -> Vec<SpeechChunk> {
+    let mut all: Vec<SpeechChunk> = Vec::new();
+    for (n, part) in parts.into_iter().enumerate() {
+        let (from, to) = (n * part_len, (n + 1) * part_len);
+        for mut span in part {
+            if n > 0 && span.start_sample == from {
+                if let Some(last) = all.last_mut().filter(|last| last.end_sample >= from) {
+                    last.end_sample = span.end_sample;
+                    if span.end_sample == to { last.end_sample = (to + pad).min(total); }
+                    continue;
+                }
+                span.start_sample = from.saturating_sub(pad);
+            }
+            if span.end_sample == to {
+                span.end_sample = (to + pad).min(total);
+            }
+            all.push(span);
+        }
+    }
+    all
 }
 
 fn run_silero_vad_single(
@@ -237,28 +258,43 @@ fn run_energy_vad(
     spans
 }
 
-fn merge_into_asr_chunks(
-    spans: &[SpeechChunk],
-    total_samples: usize,
-    max_chunk_secs: f64,
-) -> Vec<SpeechChunk> {
+/// How far before the limit to look for a place to cut.
+const LOOK_BACK_SECS: usize = 5;
+
+/// The middle of the quietest tenth of a second in the last seconds before `limit`, where a word is
+/// least likely to be cut in two. Of equally quiet ones, the last.
+fn quietest(audio: &[f32], from: usize, limit: usize) -> usize {
+    const FRAME: usize = TARGET_SAMPLE_RATE as usize / 50;
+    const FRAMES: usize = 5;
+    let from = from.max(limit.saturating_sub(LOOK_BACK_SECS * TARGET_SAMPLE_RATE as usize));
+    let energy: Vec<f32> = audio[from..limit].chunks_exact(FRAME).map(|f| f.iter().map(|s| s * s).sum()).collect();
+    let mut best = (f32::MAX, limit);
+    for (i, frames) in energy.windows(FRAMES).enumerate() {
+        let sum = frames.iter().sum::<f32>();
+        if sum <= best.0 {
+            best = (sum, from + i * FRAME + FRAMES * FRAME / 2);
+        }
+    }
+    best.1
+}
+
+fn merge_into_asr_chunks(spans: &[SpeechChunk], audio: &[f32], max_chunk_secs: f64) -> Vec<SpeechChunk> {
     let max_samples = (max_chunk_secs * TARGET_SAMPLE_RATE as f64) as usize;
     let mut merged: Vec<SpeechChunk> = Vec::new();
 
     for &sp in spans {
         let mut s = sp.start_sample;
-        let e = sp.end_sample.min(total_samples);
+        let e = sp.end_sample.min(audio.len());
         while e > s {
-            let cur_end = (s + max_samples).min(e);
             if let Some(last) = merged.last_mut() {
-                if cur_end.saturating_sub(last.start_sample) <= max_samples
+                if e.saturating_sub(last.start_sample) <= max_samples
                     && s <= last.end_sample + TARGET_SAMPLE_RATE as usize * 2
                 {
-                    last.end_sample = last.end_sample.max(cur_end);
-                    s = cur_end;
-                    continue;
+                    last.end_sample = last.end_sample.max(e);
+                    break;
                 }
             }
+            let cur_end = if e - s > max_samples { quietest(audio, s + max_samples / 2, s + max_samples) } else { e };
             // Padded regions overlap at short pauses. Cut there, or both chunks repeat the word.
             if let Some(last) = merged.last_mut() {
                 last.end_sample = last.end_sample.min(s);
@@ -300,6 +336,7 @@ fn asr_chunks_never_share_audio() {
         seed ^= seed << 17;
         seed as usize
     };
+    let silence = vec![0.0; 12 * 40 * sr];
     for case in 0..500 {
         let (mut spans, mut at) = (Vec::new(), 0);
         for _ in 0..1 + next() % 12 {
@@ -309,7 +346,7 @@ fn asr_chunks_never_share_audio() {
             at = end - 7_500 + next() % (4 * sr);
         }
         let total = spans.last().unwrap().end_sample;
-        let chunks = merge_into_asr_chunks(&spans, total, 28.0);
+        let chunks = merge_into_asr_chunks(&spans, &silence[..total], 28.0);
         for pair in chunks.windows(2) {
             assert!(pair[0].end_sample <= pair[1].start_sample, "case {case}: {pair:?}");
         }
@@ -322,4 +359,57 @@ fn asr_chunks_never_share_audio() {
             }
         }
     }
+}
+
+/// Someone reads aloud for eight minutes without a pause. Only between words is it a little
+/// quieter. Each word must be in one piece whole, and in no other.
+#[test]
+fn speech_without_a_pause_is_cut_between_words() {
+    let sr = TARGET_SAMPLE_RATE as usize;
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) as usize % n
+    };
+    let mut audio = vec![0.0f32; 8 * 60 * sr];
+    let (mut words, mut at) = (Vec::new(), 0);
+    while at < audio.len() {
+        let end = (at + sr / 5 + next(sr / 2)).min(audio.len());
+        words.push(at..end);
+        for (i, s) in audio[at..end].iter_mut().enumerate() {
+            *s = (i as f32 * 0.09).sin() * 0.3;
+        }
+        // The breath between two words, 60 to 160 ms.
+        let breath = end + sr * 6 / 100 + next(sr / 10);
+        let breath = breath.min(audio.len());
+        audio[end..breath].iter_mut().enumerate().for_each(|(i, s)| *s = (i as f32 * 0.4).sin() * 0.02);
+        at = breath;
+    }
+    // One worker's part ends in the middle of it too.
+    let part = audio.len() / 3 + 1;
+    let parts = (0..3).map(|n| vec![SpeechChunk { start_sample: n * part, end_sample: ((n + 1) * part).min(audio.len()) }]).collect();
+    let spans = join_parts(parts, part, sr / 4, audio.len());
+    assert_eq!(spans.iter().map(|s| (s.start_sample, s.end_sample)).collect::<Vec<_>>(), [(0, audio.len())]);
+    for longest in [20.0, 28.0, 30.0] {
+        let chunks = merge_into_asr_chunks(&spans, &audio, longest);
+        assert!(chunks.windows(2).all(|p| p[0].end_sample == p[1].start_sample));
+        assert!(chunks.iter().all(|c| c.end_secs() - c.start_secs() <= longest));
+        // A cut in a breath may take the edge of a word along, too short to hear.
+        let slack = sr / 50;
+        for word in &words {
+            let whole = chunks.iter().filter(|c| c.start_sample <= word.start + slack && c.end_sample + slack >= word.end).count();
+            assert_eq!(whole, 1, "{longest}: the word at {:.2} s is in {whole} pieces", word.start as f64 / sr as f64);
+        }
+    }
+}
+
+#[test]
+fn speech_at_the_edge_of_a_workers_part_keeps_its_room() {
+    let span = |start_sample, end_sample| SpeechChunk { start_sample, end_sample };
+    let joined = |parts: Vec<Vec<SpeechChunk>>| join_parts(parts, 1000, 100, 3000).iter().map(|s| (s.start_sample, s.end_sample)).collect::<Vec<_>>();
+    assert_eq!(joined(vec![vec![span(0, 300), span(500, 1000)], vec![span(1000, 1400)], vec![span(2000, 3000)]]), [(0, 300), (500, 1400), (1900, 3000)]);
+    assert_eq!(joined(vec![vec![span(500, 1000)], vec![span(1000, 2000)], vec![span(2000, 2100)]]), [(500, 2100)]);
+    assert_eq!(joined(vec![vec![span(500, 1000)], vec![], vec![span(2400, 3000)]]), [(500, 1100), (2400, 3000)]);
 }

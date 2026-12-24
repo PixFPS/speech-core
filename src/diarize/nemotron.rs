@@ -412,13 +412,16 @@ where
     if audio_16k.len() < HOP_LENGTH {
         return Err(NoSpeech.into());
     }
-    let timing = std::env::var_os("COMMS_TIMING").is_some();
+    let timing = std::env::var_os("SPEECH_TIMING").is_some();
     let t0 = std::time::Instant::now();
-    on_progress(0.02, "Loading Nemotron 3 Diarization...");
+    on_progress(0.02, "Identifying speakers...");
 
     let constants = load_constants(&model_dir.join("constants.npz"))?;
     let mut preproc = Session::new(&model_dir.join("preprocessor_core.onnx"), threads.min(8), false)?;
-    let mut model = Session::new(&model_dir.join("model.onnx"), threads, gpu)?;
+    // DirectML can't run it: some of its inputs start out empty. The processor needs about a
+    // second for a minute of audio, and CUDA 15 seconds to start, once in each run of the app.
+    let gpu = gpu && (crate::compute::cuda_has_started() || audio_16k.len() > 20 * 60 * 16_000);
+    let mut model = Session::on_nvidia(&model_dir.join("model.onnx"), threads, gpu)?;
     let t_load = t0.elapsed();
 
     // 1. Bounded-memory log-mel spectrogram
@@ -431,7 +434,7 @@ where
     let mut start_frame = 0usize;
     while start_frame < num_frames_total {
         if cancel.load(Ordering::Relaxed) {
-            return Err(anyhow!("Diarization canceled"));
+            return Err(anyhow!("Speaker Identification was canceled"));
         }
         let end_frame = (start_frame + LOG_MEL_WINDOW_FRAMES).min(num_frames_total);
         let raw_start = (start_frame * HOP_LENGTH) as isize - (N_FFT / 2) as isize;
@@ -487,13 +490,13 @@ where
 
     for (ci, start_idx) in (0..num_embeds).step_by(constants.chunk_length).enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            return Err(anyhow!("Diarization canceled"));
+            return Err(anyhow!("Speaker Identification was canceled"));
         }
         let pct = 0.15 + 0.80 * (ci as f32 / total_chunks as f32);
-        let dev = if model.uses_gpu() { "DirectML" } else { "CPU" };
+        let dev = model.backend();
         on_progress(
             pct,
-            &format!("Nemotron 3 Diarization · {dev} ({}/{})", ci + 1, total_chunks),
+            &format!("Identifying speakers · {dev} ({}/{})", ci + 1, total_chunks),
         );
 
         let end_idx = (start_idx + constants.chunk_length).min(num_embeds);
@@ -604,6 +607,6 @@ where
         );
     }
 
-    on_progress(1.0, "Nemotron 3 Diarization complete");
+    on_progress(1.0, "Speakers identified");
     Ok(spans)
 }

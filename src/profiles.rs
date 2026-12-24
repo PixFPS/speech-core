@@ -14,6 +14,12 @@ use ort::value::TensorRef;
 
 const RATE: usize = 16_000;
 
+/// The model behind [`VoiceEncoder`]. Profiles made by another one can't be compared, so save
+/// this with them, and change it here when the model changes.
+pub const VOICE_MODEL: &str = "wespeaker-resnet34";
+/// How many numbers a profile made by it has.
+pub const VOICE_SIZE: usize = 256;
+
 /// Turns speech into a voice embedding.
 pub struct VoiceEncoder {
     session: Session,
@@ -22,7 +28,7 @@ pub struct VoiceEncoder {
 impl VoiceEncoder {
     pub fn new(cpu_threads: usize, use_gpu: bool) -> Result<Self> {
         let (_, embedder) = resolve_diarization_models()
-            .ok_or_else(|| anyhow!("Speaker models not found. Install the Speaker Diarization Pack."))?;
+            .ok_or_else(|| anyhow!("Speaker models not found. Install Speaker Identification in Models."))?;
         Ok(Self {
             session: Session::new(&embedder, cpu_threads, use_gpu)?,
         })
@@ -37,6 +43,7 @@ impl VoiceEncoder {
         let out = self.session.run(ort::inputs![TensorRef::from_array_view(&input)?])?;
         let mut v = out[0].try_extract_tensor::<f32>()?.1.to_vec();
         l2_normalize(&mut v);
+        debug_assert_eq!(v.len(), VOICE_SIZE);
         ensure!((dot(&v, &v) - 1.0).abs() < 0.01, "Unusable voice sample");
         Ok(v)
     }

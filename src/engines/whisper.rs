@@ -1,7 +1,7 @@
 use crate::audio::vad::{detect_speech_chunks, SpeechChunk};
 use crate::audio::TARGET_SAMPLE_RATE;
 use crate::engines::{AsrSegment, TranscriptionConfig, TranscriptionOutput};
-use crate::types::WordTiming;
+use crate::types::{after_space, split_words, starts_word, WordTiming};
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +27,7 @@ fn load_cached_whisper(model_path: &Path, use_gpu: bool) -> Result<Arc<WhisperCo
         params.flash_attn(gpu);
         WhisperContext::new_with_params(path, params)
     };
+    check_cpu(cpu_is_new_enough())?;
     let ctx = load(use_gpu)
         .or_else(|e| {
             if !use_gpu {
@@ -39,6 +40,29 @@ fn load_cached_whisper(model_path: &Path, use_gpu: bool) -> Result<Arc<WhisperCo
     let ctx = Arc::new(ctx);
     *guard = Some((model_path.to_path_buf(), use_gpu, Arc::clone(&ctx)));
     Ok(ctx)
+}
+
+/// Whisper is built for processors with AVX2, which makes it several times faster. On an older one
+/// Windows would end the whole app at the first such instruction.
+fn cpu_is_new_enough() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::is_x86_feature_detected as has;
+        has!("avx") && has!("avx2") && has!("fma") && has!("f16c") && has!("bmi2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    true
+}
+
+fn check_cpu(new_enough: bool) -> Result<()> {
+    anyhow::ensure!(new_enough, "Whisper needs a processor with AVX2, which this PC doesn't have. Choose another model, such as Parakeet.");
+    Ok(())
+}
+
+#[test]
+fn an_old_processor_gets_a_message_instead_of_a_crash() {
+    assert!(check_cpu(true).is_ok());
+    assert!(check_cpu(false).unwrap_err().to_string().contains("AVX2"));
 }
 
 pub fn transcribe_whisper<F>(
@@ -55,7 +79,7 @@ where
         return Err(anyhow!("Audio is empty"));
     }
 
-    let timing = std::env::var_os("COMMS_TIMING").is_some();
+    let timing = std::env::var_os("SPEECH_TIMING").is_some();
     on_progress(0.02, "Loading Whisper model...");
 
     // Load Whisper model (GPU/disk) and run Silero VAD (1-thread CPU) concurrently.
@@ -238,7 +262,7 @@ fn words_from_tokens<'a>(tokens: impl Iterator<Item = (&'a [u8], f64, f64, f32)>
             continue;
         }
         match words.last_mut() {
-            Some(word) if !piece.starts_with(b" ") && !piece.starts_with(b"\t") => {
+            Some(word) if !piece.starts_with(b" ") && !piece.starts_with(b"\t") && !splits_here(&word.text, piece) => {
                 word.text.extend_from_slice(piece);
                 word.end = word.end.max(end);
                 word.probability += probability;
@@ -247,18 +271,42 @@ fn words_from_tokens<'a>(tokens: impl Iterator<Item = (&'a [u8], f64, f64, f32)>
             _ => words.push(Word { text: piece.to_vec(), start, end, probability, tokens: 1 }),
         }
     }
-    words
-        .into_iter()
-        .filter_map(|word| {
-            let text = String::from_utf8_lossy(&word.text).trim().to_string();
-            (!text.is_empty()).then(|| WordTiming {
-                start: word.start,
-                end: word.end.max(word.start + 0.03),
-                text,
-                probability: Some(word.probability / word.tokens as f32),
-            })
-        })
-        .collect()
+    let mut out: Vec<WordTiming> = Vec::with_capacity(words.len());
+    for word in words {
+        let raw = String::from_utf8_lossy(&word.text);
+        let text = raw.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let before = out.last().map_or("", |w| w.text.as_str());
+        let text = if raw.starts_with(char::is_whitespace) { after_space(before, text) } else { text.to_string() };
+        out.push(WordTiming {
+            start: word.start,
+            end: word.end.max(word.start + 0.03),
+            text,
+            probability: Some(word.probability / word.tokens as f32),
+        });
+    }
+    out
+}
+
+/// In scripts without spaces, Whisper's tokens are the words. Speakers are chosen per word, so
+/// a whole sentence must not be one.
+fn splits_here(before: &[u8], piece: &[u8]) -> bool {
+    let (Ok(before), Ok(piece)) = (std::str::from_utf8(before), std::str::from_utf8(piece)) else { return false };
+    matches!((before.chars().next_back(), piece.chars().next()), (Some(b), Some(p)) if starts_word(b, p))
+}
+
+#[test]
+fn japanese_words_can_go_to_two_speakers() {
+    let pieces = ["こん", "にち", "は", "。", "はい", "、", "元気", "です"];
+    let tokens = pieces.iter().enumerate().map(|(i, p)| (p.as_bytes(), i as f64, i as f64 + 1.0, 0.9));
+    let words = words_from_tokens(tokens);
+    let span = |start, end, speaker| crate::diarize::SpeakerSpan { start, end, speaker };
+    let rows = crate::diarize::group_words_with_speakers(&words, "audio", Some(&[span(0.0, 4.0, 0), span(4.0, 8.0, 1)]), 0);
+    let got: Vec<_> = rows.iter().map(|r| (r.speaker, r.text.as_str())).collect();
+    assert_eq!(rows.len(), 2, "{got:?}");
+    assert_eq!(got, [(0, "こんにちは。"), (1, "はい、元気です")]);
 }
 
 /// Whisper splits one Japanese, Cyrillic or emoji character across several tokens.
@@ -272,7 +320,8 @@ fn characters_split_across_tokens_stay_whole() {
     }
     tokens.push((b"<|endoftext|>", 99.0, 99.0, 1.0));
     let words = words_from_tokens(tokens.into_iter());
-    assert_eq!(words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["Привет", "会議👍", "ok"]);
+    // The space before a script without spaces is noted in the word.
+    assert_eq!(words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["Привет", " 会議👍", "ok"]);
     assert_eq!((words[0].start, words[2].end), (0.0, text.len() as f64));
     assert!(words.iter().all(|w| w.probability == Some(0.5)));
 }
@@ -286,21 +335,21 @@ fn is_whisper_hallucination(text: &str) -> bool {
 }
 
 pub fn estimate_word_timings(text: &str, start: f64, end: f64) -> Vec<WordTiming> {
-    let parts: Vec<&str> = text.split_whitespace().collect();
+    let parts = split_words(text);
     if parts.is_empty() {
         return Vec::new();
     }
-    let total_chars: usize = parts.iter().map(|w| w.len().max(1)).sum();
+    let total_chars: usize = parts.iter().map(|w| w.trim().len()).sum();
     let dur = (end - start).max(0.05);
     let mut t = start;
     let mut out = Vec::with_capacity(parts.len());
     for w in parts {
-        let frac = w.len().max(1) as f64 / total_chars as f64;
+        let frac = w.trim().len() as f64 / total_chars as f64;
         let w_end = (t + dur * frac).min(end.max(start + 0.05));
         out.push(WordTiming {
             start: t,
             end: w_end.max(t + 0.03),
-            text: w.to_string(),
+            text: w,
             probability: None,
         });
         t = w_end;
