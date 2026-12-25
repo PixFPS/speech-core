@@ -115,13 +115,25 @@ fn a_damaged_sample_rate_is_an_error_and_not_days_of_audio() {
     write_wav_16k(&path, &[0.1; 32_000]).unwrap();
     let good = std::fs::read(&path).unwrap();
     assert_eq!(good[24..28], 16_000u32.to_le_bytes());
-    for rate in [1u32, 128, 999] {
+    let no_ffmpeg = dir.path().join("ffmpeg.exe");
+    std::fs::write(&no_ffmpeg, "a web page").unwrap();
+    for rate in [999u32, 128, 1] {
         let mut bytes = good.clone();
         bytes[24..28].copy_from_slice(&rate.to_le_bytes());
-        std::fs::write(&path, bytes).unwrap();
-        for read in [decode_audio_checked(&path, 0, ""), decode_via_symphonia(&path, 0)] {
-            let error = format!("{:#}", read.err().unwrap_or_else(|| panic!("{rate} is taken for the truth")));
-            assert!(error.contains(&format!("{rate} samples a second")) || error.contains("1 sample a second"), "{error}");
+        // First only the rate, then also the bytes a second, which the WAV reader compares.
+        for fits in [false, true] {
+            if fits {
+                bytes[28..32].copy_from_slice(&(rate * 2).to_le_bytes());
+                std::fs::write(&path, &bytes).unwrap();
+                let error = decode_wav_to_16k_mono(&path).err().unwrap_or_else(|| panic!("{rate} is taken for the truth as WAV"));
+                assert!(error.to_string().starts_with("The file is damaged"), "{error:#}");
+            }
+            std::fs::write(&path, &bytes).unwrap();
+            for read in [decode_audio_checked(&path, 0, ""), decode_audio_checked(&path, 0, no_ffmpeg.to_str().unwrap()), decode_via_symphonia(&path, 0)] {
+                let error = format!("{:#}", read.err().unwrap_or_else(|| panic!("{rate} is taken for the truth")));
+                assert!(error.contains(&format!("{rate} samples a second")) || error.contains("1 sample a second"), "{error}");
+                assert!(!error.contains("FFmpeg"), "it wouldn't help: {error}");
+            }
         }
     }
     let mut bytes = good;

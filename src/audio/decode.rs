@@ -110,8 +110,15 @@ fn decode_best(path: &Path, track_index: usize, ffmpeg_override: &str) -> Result
     }
     let ffmpeg = find_ffmpeg(ffmpeg_override);
     let built_in = || decode_via_symphonia(path, track_index);
+    let without_ffmpeg = |advice: String| {
+        built_in().map_err(|e| match e.is::<TooSlow>() {
+            // FFmpeg wouldn't help.
+            true => e,
+            false => e.context(format!("Can't read the audio in {} without FFmpeg. {advice}", path.display())),
+        })
+    };
     if let Some(Err(damaged)) = ffmpeg.as_deref().map(|ffmpeg| program::check(ffmpeg, program::FFMPEG_ADVICE)) {
-        return built_in().with_context(|| format!("Can't read the audio in {} without FFmpeg. {damaged:#}", path.display()));
+        return without_ffmpeg(format!("{damaged:#}"));
     }
     let mp4_is_damaged = || mp4::Layout::read(path).is_some_and(|l| l.damaged_at.is_some());
     match ffmpeg {
@@ -144,13 +151,7 @@ fn decode_best(path: &Path, track_index: usize, ffmpeg_override: &str) -> Result
                 first => fuller(first, built_in, with_ffmpeg, -1.0),
             }
         }
-        None => built_in().with_context(|| {
-            format!(
-                "Can't read the audio in {} without FFmpeg. {}, then try again.",
-                path.display(),
-                crate::models::install_hint("FFmpeg")
-            )
-        }),
+        None => without_ffmpeg(format!("{}, then try again.", crate::models::install_hint("FFmpeg"))),
     }
 }
 
