@@ -28,6 +28,28 @@ const MAX_ERRORS_IN_A_ROW: u32 = 100_000;
 /// Losing less than this isn't worth a warning. Lengths in good files are off by less too.
 const MEANINGFUL_SECS: f64 = 2.0;
 
+/// Slower audio has no speech in it. A header that says so is damaged, and would turn an hour
+/// into days that don't fit in memory.
+const SLOWEST_RATE: u32 = 1000;
+
+/// The file claims so few samples a second. FFmpeg would believe it too.
+#[derive(Debug)]
+pub struct TooSlow(u32);
+
+impl TooSlow {
+    pub fn check(rate: u32) -> Result<()> {
+        if rate < SLOWEST_RATE { Err(Self(rate).into()) } else { Ok(()) }
+    }
+}
+
+impl std::fmt::Display for TooSlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "The file is damaged: it says that it has {} a second", crate::errors::count(self.0.into(), "sample"))
+    }
+}
+
+impl std::error::Error for TooSlow {}
+
 pub struct DecodedAudio {
     /// 16 kHz mono.
     pub samples: Vec<f32>,
@@ -81,8 +103,9 @@ pub fn decode_audio_checked(path: &Path, track_index: usize, ffmpeg_override: &s
 fn decode_best(path: &Path, track_index: usize, ffmpeg_override: &str) -> Result<DecodedAudio> {
     // By what is in the file. Its name can say anything.
     if track_index == 0 && matches!(start_of(path)[..], [b'R', b'I' | b'F', b'F' | b'6', b'F' | b'4', _, _, _, _, b'W', b'A', b'V', b'E', ..]) {
-        if let Ok(audio) = decode_wav(path) {
-            return Ok(audio);
+        match decode_wav(path) {
+            Err(e) if !e.is::<TooSlow>() => {}
+            read => return read,
         }
     }
     let ffmpeg = find_ffmpeg(ffmpeg_override);
@@ -107,6 +130,7 @@ fn decode_best(path: &Path, track_index: usize, ffmpeg_override: &str) -> Result
             let with_ffmpeg = || decode_via_ffmpeg(&ffmpeg, path, track_index);
             match built_in() {
                 Ok(audio) if !audio.samples.is_empty() && audio.warning.is_none() => Ok(audio),
+                Err(e) if e.is::<TooSlow>() => Err(e),
                 // An MP4 file lists its parts. If they are all there, and FFmpeg gets as much and
                 // has no complaint, then only something after the end is odd.
                 Ok(audio) if mp4::Layout::read(path).is_some() && !mp4_is_damaged() => {
@@ -639,6 +663,9 @@ fn read_file(
             }
         }
         if let Some(rate) = decoded {
+            if read.audio.real_secs == 0.0 {
+                TooSlow::check(rate)?;
+            }
             if unreadable > 0.0 {
                 read.audio.push_silence(unreadable);
                 read.unreadable += std::mem::take(&mut unreadable);

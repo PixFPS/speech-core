@@ -1,4 +1,5 @@
 //! WAV files, including ones a crashed recorder left unfinished and ones joined end to end.
+use super::decode::TooSlow;
 use super::timeline::Audio;
 use super::view::View;
 use anyhow::{bail, Context, Result};
@@ -22,6 +23,7 @@ pub fn read(path: &Path, audio: &mut Audio) -> Result<Option<f64>> {
         let before = audio.secs;
         let reader = WavReader::new(BufReader::with_capacity(64 * 1024, View::new(path, part.range, part.patches)?))?;
         let spec = reader.spec();
+        TooSlow::check(spec.sample_rate)?;
         match (spec.sample_format, spec.bits_per_sample) {
             (SampleFormat::Float, 32) => mix(reader, audio, |s: f32| s),
             (SampleFormat::Float, bits) => bail!("{bits}-bit float WAV"),

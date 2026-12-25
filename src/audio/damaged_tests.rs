@@ -106,6 +106,30 @@ fn a_small_hole_in_a_recording_costs_only_what_it_covers() {
     }
 }
 
+/// One damaged byte in the header made 128 samples a second of 16,000, and an hour of audio
+/// became five days of it: more than fits in memory, which ended the app.
+#[test]
+fn a_damaged_sample_rate_is_an_error_and_not_days_of_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.wav");
+    write_wav_16k(&path, &[0.1; 32_000]).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    assert_eq!(good[24..28], 16_000u32.to_le_bytes());
+    for rate in [1u32, 128, 999] {
+        let mut bytes = good.clone();
+        bytes[24..28].copy_from_slice(&rate.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        for read in [decode_audio_checked(&path, 0, ""), decode_via_symphonia(&path, 0)] {
+            let error = format!("{:#}", read.err().unwrap_or_else(|| panic!("{rate} is taken for the truth")));
+            assert!(error.contains(&format!("{rate} samples a second")) || error.contains("1 sample a second"), "{error}");
+        }
+    }
+    let mut bytes = good;
+    bytes[24..28].copy_from_slice(&4_000u32.to_le_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(decode_audio_checked(&path, 0, "").unwrap().samples.len(), 128_000);
+}
+
 #[test]
 fn a_large_hole_is_skipped_and_reported() {
     for kind in [Mkv::live(40), Mkv::finished(40)] {
