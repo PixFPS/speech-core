@@ -1,10 +1,11 @@
 //! Third test round.
-use super::refusals::{is_refused, refused};
+use super::refusals::{is_refused, refused, ONE_AT_A_TIME};
 
 /// The card ran out of memory in the first job, and in the next, without a restart, it gives
 /// wrong results. That one never passes, so it has to be remembered.
 #[test]
 fn a_lasting_failure_after_a_passing_one_is_remembered() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let model = dir.path().join("found3-model").join("encoder.onnx");
     std::fs::create_dir_all(model.parent().unwrap()).unwrap();

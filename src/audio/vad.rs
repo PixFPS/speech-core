@@ -26,14 +26,13 @@ pub fn detect_speech_chunks(
     max_chunk_secs: f64,
     min_silence_ms: u64,
     speech_pad_ms: u64,
-    cfg: &crate::engines::TranscriptionConfig,
 ) -> Vec<SpeechChunk> {
     if audio.is_empty() {
         return Vec::new();
     }
 
     let silero = resolve_silero_vad()
-        .and_then(|model_path| run_silero_vad(audio, &model_path, min_silence_ms, speech_pad_ms, cfg).ok());
+        .and_then(|model_path| run_silero_vad(audio, &model_path, min_silence_ms, speech_pad_ms).ok());
     let trusted = silero.is_some();
     let raw_spans =
         silero.unwrap_or_else(|| run_energy_vad(audio, min_silence_ms, speech_pad_ms));
@@ -54,149 +53,120 @@ pub fn detect_speech_chunks(
     merge_into_asr_chunks(&raw_spans, audio, max_chunk_secs)
 }
 
+/// Samples Silero looks at in one step: 32 ms.
+const WINDOW: usize = 512;
+/// How many steps before its part a row starts to listen, about 2 s. The model remembers what it
+/// heard, and after that its results are those of one long run.
+const LEAD_IN: usize = 64;
+
 fn run_silero_vad(
     audio: &[f32],
     model_path: &std::path::Path,
     min_silence_ms: u64,
     speech_pad_ms: u64,
-    _cfg: &crate::engines::TranscriptionConfig,
 ) -> anyhow::Result<Vec<SpeechChunk>> {
-    // For long recordings (> 5 min), split into parallel CPU segments so Silero VAD
-    // doesn't bottleneck on 1 CPU core.
-    let min_parallel_samples = 5 * 60 * TARGET_SAMPLE_RATE as usize;
-    if audio.len() >= min_parallel_samples {
-        let n_workers = (crate::compute::max_threads() / 2).clamp(2, 8);
-        let seg_len = audio.len().div_ceil(n_workers);
-        let parts: Vec<anyhow::Result<Vec<SpeechChunk>>> = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(n_workers);
-            for w in 0..n_workers {
-                let start = w * seg_len;
-                if start >= audio.len() {
-                    break;
-                }
-                let end = (start + seg_len).min(audio.len());
-                let slice = &audio[start..end];
-                handles.push(s.spawn(move || {
-                    let mut spans = run_silero_vad_single(slice, model_path, min_silence_ms, speech_pad_ms)?;
-                    for sp in &mut spans {
-                        sp.start_sample += start;
-                        sp.end_sample += start;
-                    }
-                    Ok(spans)
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        let pad = (speech_pad_ms as f64 / 1000.0 * TARGET_SAMPLE_RATE as f64) as usize;
-        return Ok(join_parts(parts.into_iter().collect::<anyhow::Result<_>>()?, seg_len, pad, audio.len()));
-    }
-    run_silero_vad_single(audio, model_path, min_silence_ms, speech_pad_ms)
+    let probs = speech_probabilities(audio, model_path, LEAD_IN)?;
+    Ok(speech_spans(&probs, audio.len(), min_silence_ms, speech_pad_ms))
 }
 
-/// Speech doesn't stop where one worker's part ends. What goes on in the next part is one piece,
-/// and what begins or ends right there gets its room on the other side.
-fn join_parts(parts: Vec<Vec<SpeechChunk>>, part_len: usize, pad: usize, total: usize) -> Vec<SpeechChunk> {
-    let mut all: Vec<SpeechChunk> = Vec::new();
-    for (n, part) in parts.into_iter().enumerate() {
-        let (from, to) = (n * part_len, (n + 1) * part_len);
-        for mut span in part {
-            if n > 0 && span.start_sample == from {
-                if let Some(last) = all.last_mut().filter(|last| last.end_sample >= from) {
-                    last.end_sample = span.end_sample;
-                    if span.end_sample == to { last.end_sample = (to + pad).min(total); }
-                    continue;
+/// How likely each window holds speech. Long recordings are cut into parts, and the model hears
+/// several of them side by side in each run, on several threads: one step of a single part
+/// takes nearly as long as one of sixteen.
+fn speech_probabilities(audio: &[f32], model_path: &std::path::Path, lead_in: usize) -> anyhow::Result<Vec<f32>> {
+    const ROWS: usize = 16;
+    /// A minute. Shorter parts would mostly be lead-in.
+    const SHORTEST: usize = 60 * TARGET_SAMPLE_RATE as usize / WINDOW;
+    let windows = audio.len().div_ceil(WINDOW);
+    let workers = (crate::compute::max_threads() * 2 / 3).max(1);
+    let parts = (windows / SHORTEST).clamp(1, workers * ROWS);
+    let part = windows.div_ceil(parts).max(1);
+    let starts: Vec<usize> = (0..windows).step_by(part).collect();
+    let mut probs = vec![0.0f32; windows];
+    let rows = starts.len().div_ceil(workers).max(1);
+    std::thread::scope(|s| {
+        let workers: Vec<_> = starts
+            .chunks(rows)
+            .zip(probs.chunks_mut(part * rows))
+            .map(|(starts, probs)| s.spawn(move || listen(audio, model_path, starts, part, lead_in, probs)))
+            .collect();
+        workers.into_iter().try_for_each(|w| w.join().unwrap())
+    })?;
+    Ok(probs)
+}
+
+/// Runs the model over the parts of `part` windows beginning at `starts`, side by side. `probs`
+/// has room for all of them, one after another.
+fn listen(audio: &[f32], model_path: &std::path::Path, starts: &[usize], part: usize, lead_in: usize, probs: &mut [f32]) -> anyhow::Result<()> {
+    const CONTEXT: usize = 64;
+    // A tiny recurrent model: on a graphics card, starting each step takes longer than the step.
+    let mut session = create_ort_session(model_path, 1, false)?;
+    let rows = starts.len();
+    let mut state = ndarray::Array3::<f32>::zeros((2, rows, 128));
+    let mut input = Array2::<f32>::zeros((rows, CONTEXT + WINDOW));
+    let sr = ndarray::arr1(&[TARGET_SAMPLE_RATE as i64]);
+    // The first part has nothing before it, and hears silence instead of a lead-in.
+    let lead_in = if starts == [0] { 0 } else { lead_in };
+    for step in 0..lead_in + part {
+        for (row, &start) in input.rows_mut().into_iter().zip(starts) {
+            let row = row.into_slice().expect("rows are in one piece");
+            let from = (start + step) as isize - lead_in as isize;
+            let sample = |i: isize| usize::try_from(i).ok().and_then(|i| audio.get(i)).copied().unwrap_or(0.0);
+            let first = from * WINDOW as isize - CONTEXT as isize;
+            match usize::try_from(first).ok().and_then(|first| audio.get(first..first + CONTEXT + WINDOW)) {
+                // The first window of a part has no context, as at the start of a recording.
+                Some(all) if step > 0 => row.copy_from_slice(all),
+                _ => row.iter_mut().enumerate().for_each(|(i, v)| *v = if step == 0 && i < CONTEXT { 0.0 } else { sample(first + i as isize) }),
+            }
+        }
+        // Forget the silence before the recording.
+        if step == lead_in && starts[0] == 0 {
+            state.index_axis_mut(ndarray::Axis(1), 0).fill(0.0);
+        }
+        let out = session.run(ort::inputs![
+            "input" => TensorRef::from_array_view(&input)?,
+            "state" => TensorRef::from_array_view(&state)?,
+            "sr" => TensorRef::from_array_view(&sr)?
+        ])?;
+        let (_, found) = out[0].try_extract_tensor::<f32>()?;
+        let (_, new_state) = out[1].try_extract_tensor::<f32>()?;
+        anyhow::ensure!(found.len() == rows && new_state.len() == state.len(), "Unexpected results of the speech model");
+        state.as_slice_mut().unwrap().copy_from_slice(new_state);
+        if let Some(at) = step.checked_sub(lead_in) {
+            for (row, &p) in found.iter().enumerate() {
+                if let Some(place) = probs.get_mut(row * part + at) {
+                    *place = p;
                 }
-                span.start_sample = from.saturating_sub(pad);
             }
-            if span.end_sample == to {
-                span.end_sample = (to + pad).min(total);
-            }
-            all.push(span);
         }
     }
-    all
+    Ok(())
 }
 
-fn run_silero_vad_single(
-    audio: &[f32],
-    model_path: &std::path::Path,
-    min_silence_ms: u64,
-    speech_pad_ms: u64,
-) -> anyhow::Result<Vec<SpeechChunk>> {
-    // Silero VAD is a tiny 2 MB recurrent model invoked per 32 ms frame.
-    // Running it on DirectML pays per-frame GPU dispatch/sync overhead (50x slower than 1-thread CPU).
-    let mut session = create_ort_session(model_path, 1, false)?;
-
-    let window = 512usize; // 32 ms at 16 kHz
-    let context_len = 64usize;
-    let mut state = ndarray::Array3::<f32>::zeros((2, 1, 128));
-    let mut input_arr = Array2::<f32>::zeros((1, context_len + window));
-    let sr = ndarray::arr1(&[TARGET_SAMPLE_RATE as i64]);
-
+/// Where someone speaks, with some room on both sides.
+fn speech_spans(probs: &[f32], samples: usize, min_silence_ms: u64, speech_pad_ms: u64) -> Vec<SpeechChunk> {
     let threshold = 0.45f32;
     let min_silence_windows = ((min_silence_ms as f64 / 32.0).round() as usize).max(1);
     let pad_samples = ((speech_pad_ms as f64 / 1000.0) * TARGET_SAMPLE_RATE as f64) as usize;
 
     let mut spans = Vec::new();
-    let mut in_speech = false;
-    let mut speech_start = 0usize;
+    let mut speech_start = None;
     let mut silence_count = 0usize;
-
-    let mut pos = 0usize;
-    while pos < audio.len() {
-        let buf = input_arr.as_slice_mut().unwrap();
-        if pos > 0 {
-            buf.copy_within(window..window + context_len, 0);
-        }
-        let end = (pos + window).min(audio.len());
-        let len = end - pos;
-        buf[context_len..context_len + len].copy_from_slice(&audio[pos..end]);
-        if len < window {
-            buf[context_len + len..].fill(0.0);
-        }
-
-        let outputs = session.run(ort::inputs![
-            "input" => TensorRef::from_array_view(&input_arr)?,
-            "state" => TensorRef::from_array_view(&state)?,
-            "sr" => TensorRef::from_array_view(&sr)?
-        ])?;
-
-        let (_, prob_slice) = outputs[0].try_extract_tensor::<f32>()?;
-        let prob = prob_slice.first().copied().unwrap_or(0.0);
-        let (_, new_state_slice) = outputs[1].try_extract_tensor::<f32>()?;
-        if new_state_slice.len() == state.len() {
-            state.as_slice_mut().unwrap().copy_from_slice(new_state_slice);
-        }
-
+    for (i, &prob) in probs.iter().enumerate() {
+        let pos = i * WINDOW;
         if prob >= threshold {
-            if !in_speech {
-                in_speech = true;
-                speech_start = pos.saturating_sub(pad_samples);
-            }
+            speech_start.get_or_insert(pos.saturating_sub(pad_samples));
             silence_count = 0;
-        } else if in_speech {
+        } else if let Some(start_sample) = speech_start {
             silence_count += 1;
             if silence_count >= min_silence_windows {
-                let end_sample = (pos + pad_samples).min(audio.len());
-                spans.push(SpeechChunk {
-                    start_sample: speech_start,
-                    end_sample,
-                });
-                in_speech = false;
+                spans.push(SpeechChunk { start_sample, end_sample: (pos + pad_samples).min(samples) });
+                speech_start = None;
                 silence_count = 0;
             }
         }
-        pos += window;
     }
-
-    if in_speech {
-        spans.push(SpeechChunk {
-            start_sample: speech_start,
-            end_sample: audio.len(),
-        });
-    }
-
-    Ok(spans)
+    spans.extend(speech_start.map(|start_sample| SpeechChunk { start_sample, end_sample: samples }));
+    spans
 }
 
 fn run_energy_vad(
@@ -387,10 +357,7 @@ fn speech_without_a_pause_is_cut_between_words() {
         audio[end..breath].iter_mut().enumerate().for_each(|(i, s)| *s = (i as f32 * 0.4).sin() * 0.02);
         at = breath;
     }
-    // One worker's part ends in the middle of it too.
-    let part = audio.len() / 3 + 1;
-    let parts = (0..3).map(|n| vec![SpeechChunk { start_sample: n * part, end_sample: ((n + 1) * part).min(audio.len()) }]).collect();
-    let spans = join_parts(parts, part, sr / 4, audio.len());
+    let spans = speech_spans(&vec![1.0; audio.len().div_ceil(WINDOW)], audio.len(), 450, 250);
     assert_eq!(spans.iter().map(|s| (s.start_sample, s.end_sample)).collect::<Vec<_>>(), [(0, audio.len())]);
     for longest in [20.0, 28.0, 30.0] {
         let chunks = merge_into_asr_chunks(&spans, &audio, longest);
@@ -406,10 +373,35 @@ fn speech_without_a_pause_is_cut_between_words() {
 }
 
 #[test]
-fn speech_at_the_edge_of_a_workers_part_keeps_its_room() {
-    let span = |start_sample, end_sample| SpeechChunk { start_sample, end_sample };
-    let joined = |parts: Vec<Vec<SpeechChunk>>| join_parts(parts, 1000, 100, 3000).iter().map(|s| (s.start_sample, s.end_sample)).collect::<Vec<_>>();
-    assert_eq!(joined(vec![vec![span(0, 300), span(500, 1000)], vec![span(1000, 1400)], vec![span(2000, 3000)]]), [(0, 300), (500, 1400), (1900, 3000)]);
-    assert_eq!(joined(vec![vec![span(500, 1000)], vec![span(1000, 2000)], vec![span(2000, 2100)]]), [(500, 2100)]);
-    assert_eq!(joined(vec![vec![span(500, 1000)], vec![], vec![span(2400, 3000)]]), [(500, 1100), (2400, 3000)]);
+fn speech_gets_room_and_short_pauses_stay_in_it() {
+    let mut probs = vec![0.0f32; 200];
+    probs[50..80].fill(0.9);
+    probs[85..100].fill(0.9);
+    probs[190..].fill(0.9);
+    let samples = 200 * WINDOW - 100;
+    let spans: Vec<_> = speech_spans(&probs, samples, 450, 250).iter().map(|s| (s.start_sample, s.end_sample)).collect();
+    // 14 quiet windows end it.
+    assert_eq!(spans, [(50 * WINDOW - 4000, 113 * WINDOW + 4000), (190 * WINDOW - 4000, samples)]);
+    assert!(speech_spans(&[0.1; 50], 50 * WINDOW, 450, 250).is_empty());
+}
+
+/// A long recording is heard in parts. That must find what one run from start to end finds.
+#[test]
+#[ignore = "needs Silero VAD in SPEECH_MODELS_DIR and MEASURE_WAV"]
+fn parts_hear_what_one_run_hears() {
+    let audio = crate::audio::decode_wav_to_16k_mono(std::path::Path::new(&std::env::var("MEASURE_WAV").unwrap())).unwrap();
+    let model = resolve_silero_vad().unwrap();
+    let mut whole = vec![0.0; audio.len().div_ceil(WINDOW)];
+    let started = std::time::Instant::now();
+    let windows = whole.len();
+    listen(&audio, &model, &[0], windows, 0, &mut whole).unwrap();
+    let one = started.elapsed().as_secs_f64();
+    let parts = speech_probabilities(&audio, &model, LEAD_IN).unwrap();
+    let off = whole.iter().zip(&parts).filter(|(a, b)| (*a - *b).abs() > 0.05).count();
+    let most = whole.iter().zip(&parts).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    let spans = |p: &[f32]| speech_spans(p, audio.len(), 450, 250).iter().map(|s| (s.start_sample, s.end_sample)).collect::<Vec<_>>();
+    let (a, b) = (spans(&whole), spans(&parts));
+    let same = a.iter().filter(|s| b.contains(s)).count();
+    println!("one run {one:.2} s, parts {:.2} s, {off} of {windows} windows off by more than 0.05, at most {most:.3}, {same} of {} spans the same", started.elapsed().as_secs_f64() - one, a.len());
+    assert!(same * 100 >= a.len() * 90 && off * 100 < windows);
 }

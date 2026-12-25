@@ -112,7 +112,7 @@ pub fn is_refused(model: &Path, backend: &str) -> bool {
 }
 
 /// Call it when the card failed at something the processor could do.
-pub(super) fn refused(model: &Path, backend: &str, reason: &str) {
+pub(crate) fn refused(model: &Path, backend: &str, reason: &str) {
     let mut known = known();
     let mut this = this_try(model, backend);
     let passing = may_pass(reason);
@@ -169,7 +169,7 @@ pub(super) fn worked(model: &Path, backend: &str) {
 }
 
 /// Out of memory, or the card was reset or taken away.
-fn may_pass(reason: &str) -> bool {
+pub(crate) fn may_pass(reason: &str) -> bool {
     let reason = reason.to_ascii_lowercase();
     ["887a", "8007000e", "allocate memory", "out of memory", "not enough memory"].iter().any(|r| reason.contains(r))
 }
@@ -199,12 +199,17 @@ fn drivers() -> String {
     all.collect::<Vec<_>>().join("; ")
 }
 
+/// Tests that change what is known take turns: they share one file.
+#[cfg(test)]
+pub(super) static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_failure_is_remembered_until_something_changes() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let model = dir.path().join("some-model").join("encoder.onnx");
         std::fs::create_dir_all(model.parent().unwrap()).unwrap();

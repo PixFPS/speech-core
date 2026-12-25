@@ -87,7 +87,7 @@ where
         std::thread::scope(|s| -> Result<_> {
             let vad_handle = s.spawn(|| {
                 let tv = std::time::Instant::now();
-                let c = detect_speech_chunks(audio_16k, 28.0, 450, 250, cfg);
+                let c = detect_speech_chunks(audio_16k, 28.0, 450, 250);
                 (c, tv.elapsed())
             });
             let tl = std::time::Instant::now();

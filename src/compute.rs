@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 mod allow_zero;
-mod refusals;
+pub(crate) mod refusals;
 #[cfg(test)]
 mod found3;
 pub use refusals::is_refused;
@@ -33,22 +33,24 @@ pub fn default_threads() -> usize {
 }
 
 /// How many tracks of one recording to transcribe at the same time. Two on an NVIDIA GPU
-/// with room left for two copies of the models, otherwise one: a GPU that runs out of
+/// with room left for what both need, otherwise one: a GPU that runs out of
 /// memory, or a CPU that is already busy, would only get slower. Asks the driver what is
 /// free right now, so call it as a job starts.
 pub fn tracks_at_once(backend: crate::models::AsrBackend, use_gpu: bool) -> usize {
     use crate::models::{gpu_pack, AsrBackend::*};
-    let on_gpu = use_gpu && match backend {
-        ParakeetOnnx => gpu_pack::is_active(),
-        WhisperCpp => cfg!(feature = "vulkan"),
-        MoonshineOnnx | OpenAiApi => false,
+    let needed_mb = match backend {
+        // Both tracks share one copy of it.
+        ParakeetOnnx if gpu_pack::is_active() => 7_000,
+        WhisperCpp if cfg!(feature = "vulkan") => 10_000,
+        _ => return 1,
     };
-    if on_gpu { fit(gpu_pack::free_memory_mb()) } else { 1 }
+    if use_gpu { fit(gpu_pack::free_memory_mb(), needed_mb) } else { 1 }
 }
 
-fn fit(free_mb: u64) -> usize {
-    if free_mb >= 10_000 { 2 } else { 1 }
+fn fit(free_mb: u64, needed_mb: u64) -> usize {
+    if free_mb >= needed_mb { 2 } else { 1 }
 }
+
 
 /// What a model needs to run on a graphics card.
 #[derive(Clone, Copy, PartialEq)]
@@ -77,6 +79,8 @@ pub struct Session {
     /// A first run on the graphics card worked.
     proved: bool,
     gpu: bool,
+    /// A failure of the card is an error.
+    only_card: bool,
     backend: &'static str,
 }
 
@@ -122,7 +126,14 @@ impl Session {
         let mut builder = match backend {
             GpuBackend::Cuda => {
                 use ort::ep::CUDA;
-                let provider = CUDA::default().build().error_on_failure();
+                // By default it tries every way to run a convolution, again for each new size of input.
+                // That took longer than the transcription.
+                let provider = CUDA::default()
+                    .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
+                    // Otherwise it takes twice as much memory each time it needs more.
+                    .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
+                    .build()
+                    .error_on_failure();
                 builder
                     .with_execution_providers([provider])
                     .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -214,11 +225,34 @@ impl Session {
         Self::make(path, threads, gpu, Needs::Nvidia)
     }
 
+    /// Only on CUDA. An error if it can't be opened there.
+    #[cfg(windows)]
+    pub fn on_cuda(path: &Path, threads: usize) -> Result<Self> {
+        let threads = threads.clamp(1, max_threads());
+        let inner = Self::open_with(path, threads, GpuBackend::Cuda, Needs::NoZeroSizes)?;
+        record_backend(path, "CUDA");
+        Ok(Self { inner, path: path.into(), threads, needs: Needs::NoZeroSizes, proved: false, gpu: true, only_card: false, backend: "CUDA" })
+    }
+
+    #[cfg(not(windows))]
+    pub fn on_cuda(path: &Path, _threads: usize) -> Result<Self> {
+        anyhow::bail!("The model {} can't run on CUDA here", path.display())
+    }
+
+    /// Like `run`, but an error if the card fails. For a trial, which is not worth doing on the
+    /// processor.
+    pub fn run_on_card<'i, 'v: 'i, const N: usize>(&mut self, inputs: impl Into<SessionInputs<'i, 'v, N>>) -> Result<Vec<DynValue>> {
+        self.only_card = true;
+        let found = self.run(inputs);
+        self.only_card = false;
+        found
+    }
+
     fn make(path: &Path, threads: usize, gpu: bool, needs: Needs) -> Result<Self> {
         let threads = threads.clamp(1, max_threads());
         let (inner, backend) = Self::open(path, threads, gpu, needs)?;
         record_backend(path, backend);
-        Ok(Self { inner, path: path.into(), threads, needs, proved: false, gpu: backend != "CPU", backend })
+        Ok(Self { inner, path: path.into(), threads, needs, proved: false, gpu: backend != "CPU", only_card: false, backend })
     }
 
     // Some dynamic graphs only fail when the first real input reaches the GPU.
@@ -242,7 +276,7 @@ impl Session {
             Ok(outputs.into_iter().map(|(_, v)| v).collect())
         };
         match infer(&mut self.inner) {
-            Err(e) if self.gpu => {
+            Err(e) if self.gpu && !self.only_card => {
                 tracing::warn!(
                     "{} inference failed for {} ({e}). Retrying on CPU.",
                     self.backend,
@@ -367,7 +401,7 @@ mod tests {
     #[test]
     fn two_tracks_need_room_on_the_gpu() {
         // A free 16 GB card, the same card with a language model loaded, and an unreadable one.
-        assert_eq!([14_000, 2_900, 0].map(fit), [2, 1, 1]);
+        assert_eq!([14_000, 2_900, 0].map(|free| fit(free, 7_000)), [2, 1, 1]);
         assert_eq!(tracks_at_once(crate::models::AsrBackend::OpenAiApi, true), 1);
         assert_eq!(tracks_at_once(crate::models::AsrBackend::ParakeetOnnx, false), 1);
     }

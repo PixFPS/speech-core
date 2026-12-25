@@ -7,7 +7,8 @@ use ndarray::{Array1, Array2, Array3};
 use ort::value::TensorRef;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 
 const HOP_LENGTH: usize = 160;
@@ -397,6 +398,80 @@ impl SpeakerCache {
     }
 }
 
+/// The samples behind the frames from `start_frame` to `end_frame`, with silence around the recording.
+fn preemphasized(audio_16k: &[f32], start_frame: usize, end_frame: usize) -> Vec<f32> {
+    let num_samples = audio_16k.len();
+    let raw_start = (start_frame * HOP_LENGTH) as isize - (N_FFT / 2) as isize;
+    let raw_end = ((end_frame - 1) * HOP_LENGTH) as isize - (N_FFT / 2) as isize + N_FFT as isize;
+    let lookback = raw_start - 1;
+    let real_start = lookback.max(0) as usize;
+    let real_end = (raw_end.min(num_samples as isize)).max(real_start as isize) as usize;
+    let real_seg = &audio_16k[real_start..real_end];
+    
+    let (preemph_real, content_start): (Vec<f32>, isize) = if lookback >= 0 {
+        let mut v = Vec::with_capacity(real_seg.len().saturating_sub(1));
+        for i in 1..real_seg.len() {
+            v.push(real_seg[i] - PREEMPHASIS * real_seg[i - 1]);
+        }
+        (v, raw_start)
+    } else {
+        let mut v = real_seg.to_vec();
+        for i in (1..v.len()).rev() {
+            v[i] -= PREEMPHASIS * v[i - 1];
+        }
+        (v, real_start as isize)
+    };
+    
+    let left_pad = (content_start - raw_start).max(0) as usize;
+    let right_pad = (raw_end - real_end as isize).max(0) as usize;
+    let total_len = left_pad + preemph_real.len() + right_pad;
+    let mut preemphasized = vec![0.0f32; total_len];
+    preemphasized[left_pad..left_pad + preemph_real.len()].copy_from_slice(&preemph_real);
+    preemphasized
+}
+
+/// The features as they come, one window after another in any order.
+struct Windows {
+    from: Receiver<(usize, Vec<f32>)>,
+    ready: std::collections::BTreeMap<usize, Vec<f32>>,
+}
+
+impl Windows {
+    /// Frames `start` to `end`, as soon as they are there. What is before `start` is not needed again.
+    fn take(&mut self, start: usize, end: usize) -> Result<Vec<f32>> {
+        let first = start / LOG_MEL_WINDOW_FRAMES;
+        self.ready = self.ready.split_off(&first);
+        let mut out = Vec::with_capacity((end - start) * 128);
+        for n in first..end.div_ceil(LOG_MEL_WINDOW_FRAMES) {
+            while !self.ready.contains_key(&n) {
+                let (n, mel) = self.from.recv().context("The features for the speaker model are incomplete")?;
+                self.ready.insert(n, mel);
+            }
+            let at = |frame: usize| (frame.max(n * LOG_MEL_WINDOW_FRAMES) - n * LOG_MEL_WINDOW_FRAMES).min(LOG_MEL_WINDOW_FRAMES) * 128;
+            out.extend_from_slice(&self.ready[&n][at(start)..at(end)]);
+        }
+        Ok(out)
+    }
+}
+
+#[test]
+fn windows_come_in_any_order() {
+    let (to, from) = sync_channel(9);
+    let frames = LOG_MEL_WINDOW_FRAMES * 3 + 50;
+    let all: Vec<f32> = (0..frames * 128).map(|i| (i / 7) as f32).collect();
+    for n in [2, 0, 3, 1] {
+        to.send((n, all.chunks(LOG_MEL_WINDOW_FRAMES * 128).nth(n).unwrap().to_vec())).unwrap();
+    }
+    drop(to);
+    let mut windows = Windows { from, ready: Default::default() };
+    for start in (0..frames).step_by(2720) {
+        let end = (start + 2720 + 320).min(frames);
+        assert!(windows.take(start, end).unwrap() == all[start * 128..end * 128], "{start}");
+    }
+    assert!(windows.ready.keys().eq(&[2, 3]), "used ones are gone");
+    assert!(windows.take(LOG_MEL_WINDOW_FRAMES * 4, LOG_MEL_WINDOW_FRAMES * 4 + 1).is_err(), "no more will come");
+}
+
 /// Runs NVIDIA Nemotron 3 Diarization (fp32 ONNX) on 16 kHz mono audio.
 pub fn diarize_nemotron<F>(
     audio_16k: &[f32],
@@ -417,64 +492,47 @@ where
     on_progress(0.02, "Identifying speakers...");
 
     let constants = load_constants(&model_dir.join("constants.npz"))?;
-    let mut preproc = Session::new(&model_dir.join("preprocessor_core.onnx"), threads.min(8), false)?;
     // DirectML can't run it: some of its inputs start out empty. The processor needs about a
     // second for a minute of audio, and CUDA 15 seconds to start, once in each run of the app.
     let gpu = gpu && (crate::compute::cuda_has_started() || audio_16k.len() > 20 * 60 * 16_000);
-    let mut model = Session::on_nvidia(&model_dir.join("model.onnx"), threads, gpu)?;
     let t_load = t0.elapsed();
 
     // 1. Bounded-memory log-mel spectrogram
-    let t_mel0 = std::time::Instant::now();
     on_progress(0.08, "Extracting Nemotron audio features...");
-    let num_samples = audio_16k.len();
-    let num_frames_total = 1 + num_samples / HOP_LENGTH;
-    let mut mel = vec![0.0f32; num_frames_total * 128];
-
-    let mut start_frame = 0usize;
-    while start_frame < num_frames_total {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(anyhow!("Speaker Identification was canceled"));
+    let num_frames_total = 1 + audio_16k.len() / HOP_LENGTH;
+    // Every window stands on its own, so several are made at the same time, while the model opens
+    // and works on the first ones.
+    let total_windows = num_frames_total.div_ceil(LOG_MEL_WINDOW_FRAMES);
+    let next = AtomicUsize::new(0);
+    let make = |to: SyncSender<(usize, Vec<f32>)>| -> Result<()> {
+        let mut preproc = Session::new(&model_dir.join("preprocessor_core.onnx"), 1, false)?;
+        loop {
+            let n = next.fetch_add(1, Ordering::Relaxed);
+            if n >= total_windows {
+                return Ok(());
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(anyhow!("Speaker Identification was canceled"));
+            }
+            let start_frame = n * LOG_MEL_WINDOW_FRAMES;
+            let end_frame = (start_frame + LOG_MEL_WINDOW_FRAMES).min(num_frames_total);
+            let preemphasized = preemphasized(audio_16k, start_frame, end_frame);
+            let arr = Array2::from_shape_vec((1, preemphasized.len()), preemphasized)?;
+            let out = preproc.run(ort::inputs!["preemphasized" => TensorRef::from_array_view(&arr)?])?;
+            let (_, found) = out[0].try_extract_tensor::<f32>()?;
+            let mut mel = found[..(end_frame - start_frame) * 128].to_vec();
+            if end_frame == num_frames_total {
+                let last = mel.len() - 128;
+                mel[last..].fill(0.0);
+            }
+            // Nobody takes it when the rest failed or was canceled.
+            if to.send((n, mel)).is_err() {
+                return Ok(());
+            }
         }
-        let end_frame = (start_frame + LOG_MEL_WINDOW_FRAMES).min(num_frames_total);
-        let raw_start = (start_frame * HOP_LENGTH) as isize - (N_FFT / 2) as isize;
-        let raw_end = ((end_frame - 1) * HOP_LENGTH) as isize - (N_FFT / 2) as isize + N_FFT as isize;
-        let lookback = raw_start - 1;
-        let real_start = lookback.max(0) as usize;
-        let real_end = (raw_end.min(num_samples as isize)).max(real_start as isize) as usize;
-        let real_seg = &audio_16k[real_start..real_end];
-
-        let (preemph_real, content_start): (Vec<f32>, isize) = if lookback >= 0 {
-            let mut v = Vec::with_capacity(real_seg.len().saturating_sub(1));
-            for i in 1..real_seg.len() {
-                v.push(real_seg[i] - PREEMPHASIS * real_seg[i - 1]);
-            }
-            (v, raw_start)
-        } else {
-            let mut v = real_seg.to_vec();
-            for i in (1..v.len()).rev() {
-                v[i] -= PREEMPHASIS * v[i - 1];
-            }
-            (v, real_start as isize)
-        };
-
-        let left_pad = (content_start - raw_start).max(0) as usize;
-        let right_pad = (raw_end - real_end as isize).max(0) as usize;
-        let total_len = left_pad + preemph_real.len() + right_pad;
-        let mut preemphasized = vec![0.0f32; total_len];
-        preemphasized[left_pad..left_pad + preemph_real.len()].copy_from_slice(&preemph_real);
-
-        let arr = Array2::from_shape_vec((1, total_len), preemphasized)?;
-        let out = preproc.run(ort::inputs!["preemphasized" => TensorRef::from_array_view(&arr)?])?;
-        let (_, mel_chunk) = out[0].try_extract_tensor::<f32>()?;
-        let count = end_frame - start_frame;
-        mel[start_frame * 128..end_frame * 128].copy_from_slice(&mel_chunk[..count * 128]);
-        start_frame = end_frame;
-    }
-    if num_frames_total > 0 {
-        mel[(num_frames_total - 1) * 128..num_frames_total * 128].fill(0.0);
-    }
-    let t_mel = t_mel0.elapsed();
+    };
+    let (to, from) = sync_channel(32);
+    let mut waited = std::time::Duration::ZERO;
 
     // 2. Offline chunked streaming loop with speaker cache
     let t_inf0 = std::time::Instant::now();
@@ -484,63 +542,75 @@ where
     let valid_mel_frames = num_mel_frames.saturating_sub(1);
     let num_speakers = constants.num_speakers;
 
-    let mut cache = SpeakerCache::new(&constants);
-    let mut all_probs = Vec::with_capacity(num_mel_frames * num_speakers);
-    let total_chunks = num_embeds.div_ceil(constants.chunk_length).max(1);
+    let mut find = |mut mel: Windows| -> Result<Vec<f32>> {
+        let mut model = Session::on_nvidia(&model_dir.join("model.onnx"), threads, gpu)?;
+        let mut cache = SpeakerCache::new(&constants);
+        let mut all_probs = Vec::with_capacity(num_mel_frames * num_speakers);
+        let total_chunks = num_embeds.div_ceil(constants.chunk_length).max(1);
 
-    for (ci, start_idx) in (0..num_embeds).step_by(constants.chunk_length).enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(anyhow!("Speaker Identification was canceled"));
-        }
-        let pct = 0.15 + 0.80 * (ci as f32 / total_chunks as f32);
-        let dev = model.backend();
-        on_progress(
-            pct,
-            &format!("Identifying speakers · {dev} ({}/{})", ci + 1, total_chunks),
-        );
+        for (ci, start_idx) in (0..num_embeds).step_by(constants.chunk_length).enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(anyhow!("Speaker Identification was canceled"));
+            }
+            let pct = 0.15 + 0.80 * (ci as f32 / total_chunks as f32);
+            let dev = model.backend();
+            on_progress(
+                pct,
+                &format!("Identifying speakers · {dev} ({}/{})", ci + 1, total_chunks),
+            );
 
-        let end_idx = (start_idx + constants.chunk_length).min(num_embeds);
-        let num_chunk_frames = end_idx - start_idx;
+            let end_idx = (start_idx + constants.chunk_length).min(num_embeds);
+            let num_chunk_frames = end_idx - start_idx;
 
-        let mel_start = start_idx * sf;
-        let mel_end = ((end_idx + constants.chunk_right_context) * sf).min(num_mel_frames);
-        let chunk_mel_frames = mel_end - mel_start;
-        let chunk_mel = Array3::from_shape_vec(
-            (1, chunk_mel_frames, 128),
-            mel[mel_start * 128..mel_end * 128].to_vec(),
-        )?;
-        let chunk_mel_length = (mel_end.min(valid_mel_frames)).saturating_sub(mel_start) as i64;
+            let mel_start = start_idx * sf;
+            let mel_end = ((end_idx + constants.chunk_right_context) * sf).min(num_mel_frames);
+            let chunk_mel_frames = mel_end - mel_start;
+            let began = std::time::Instant::now();
+            let chunk_mel = Array3::from_shape_vec((1, chunk_mel_frames, 128), mel.take(mel_start, mel_end)?)?;
+            waited += began.elapsed();
+            let chunk_mel_length = (mel_end.min(valid_mel_frames)).saturating_sub(mel_start) as i64;
 
-        let context_embeds = cache.get_embeds();
-        let context_length = context_embeds.shape()[1];
+            let context_embeds = cache.get_embeds();
+            let context_length = context_embeds.shape()[1];
 
-        let mel_len_arr = Array1::from_vec(vec![chunk_mel_length]);
-        let ctx_len_arr = Array1::from_vec(vec![context_length as i64]);
-        // Scalar int64 inputs (shape [])
-        let mel_len_scalar = mel_len_arr.into_shape_with_order(())?;
-        let ctx_len_scalar = ctx_len_arr.into_shape_with_order(())?;
+            let mel_len_arr = Array1::from_vec(vec![chunk_mel_length]);
+            let ctx_len_arr = Array1::from_vec(vec![context_length as i64]);
+            // Scalar int64 inputs (shape [])
+            let mel_len_scalar = mel_len_arr.into_shape_with_order(())?;
+            let ctx_len_scalar = ctx_len_arr.into_shape_with_order(())?;
 
-        let out = model.run(ort::inputs![
-            "chunk_mel" => TensorRef::from_array_view(&chunk_mel)?,
-            "chunk_mel_length" => TensorRef::from_array_view(&mel_len_scalar)?,
-            "context_embeds" => TensorRef::from_array_view(&context_embeds)?,
-            "context_length" => TensorRef::from_array_view(&ctx_len_scalar)?
-        ])?;
+            let out = model.run(ort::inputs![
+                "chunk_mel" => TensorRef::from_array_view(&chunk_mel)?,
+                "chunk_mel_length" => TensorRef::from_array_view(&mel_len_scalar)?,
+                "context_embeds" => TensorRef::from_array_view(&context_embeds)?,
+                "context_length" => TensorRef::from_array_view(&ctx_len_scalar)?
+            ])?;
 
-        let (logit_shape, logits) = out[0].try_extract_tensor::<f32>()?;
-        let (_, chunk_input_embeds) = out[1].try_extract_tensor::<f32>()?;
-        let logit_frames = logit_shape[1] as usize;
+            let (logit_shape, logits) = out[0].try_extract_tensor::<f32>()?;
+            let (_, chunk_input_embeds) = out[1].try_extract_tensor::<f32>()?;
+            let logit_frames = logit_shape[1] as usize;
 
-        cache.update(chunk_input_embeds, logits, logit_frames, num_chunk_frames);
+            cache.update(chunk_input_embeds, logits, logit_frames, num_chunk_frames);
 
-        let start_logit = context_length * sf;
-        let end_logit = ((context_length + num_chunk_frames) * sf).min(logit_frames);
-        for f in start_logit..end_logit {
-            for sp in 0..num_speakers {
-                all_probs.push(sigmoid(logits[f * num_speakers + sp]));
+            let start_logit = context_length * sf;
+            let end_logit = ((context_length + num_chunk_frames) * sf).min(logit_frames);
+            for f in start_logit..end_logit {
+                for sp in 0..num_speakers {
+                    all_probs.push(sigmoid(logits[f * num_speakers + sp]));
+                }
             }
         }
-    }
+        Ok(all_probs)
+    };
+    let all_probs = std::thread::scope(|s| {
+        let workers = threads.clamp(1, 8).min(total_windows);
+        let makers: Vec<_> = (0..workers).map(|_| { let (make, to) = (&make, to.clone()); s.spawn(move || make(to)) }).collect();
+        drop(to);
+        // It takes no more windows when it ends, so no maker waits for that.
+        let found = find(Windows { from, ready: Default::default() });
+        makers.into_iter().try_for_each(|m| m.join().unwrap())?;
+        found
+    })?;
 
     let valid_frames = (all_probs.len() / num_speakers).min(num_mel_frames);
 
@@ -598,10 +668,10 @@ where
 
     if timing {
         eprintln!(
-            "[TIMING] nemotron: load={:.3}s mel={:.3}s infer={:.3}s speakers={} spans={}",
+            "[TIMING] nemotron: load={:.3}s infer={:.3}s, of which waiting {:.3}s, speakers={} spans={}",
             t_load.as_secs_f64(),
-            t_mel.as_secs_f64(),
             t_inf0.elapsed().as_secs_f64(),
+            waited.as_secs_f64(),
             next_id,
             spans.len()
         );

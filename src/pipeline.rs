@@ -147,6 +147,38 @@ fn voice_times_survive_asking_for_one_voice() -> Result<()> {
     Ok(())
 }
 
+/// Recognition and voices run at the same time and each says how far it is. Shown is what both
+/// have done together, which never goes back, and the stage of the one with more left to do.
+struct BothAtOnce<'a, F> {
+    /// How much of the whole each is.
+    shares: [f32; 2],
+    state: std::sync::Mutex<[(f32, String); 2]>,
+    show: &'a F,
+}
+
+impl<F: Fn(f32, &str)> BothAtOnce<'_, F> {
+    fn at(&self, which: usize, part: f32, stage: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let before = state[which].0;
+        state[which] = (part.clamp(before, 1.0), stage.to_string());
+        let behind = usize::from(state[1].0 < state[0].0 && !state[1].1.is_empty() || state[0].1.is_empty());
+        (self.show)(self.shares[0] * state[0].0 + self.shares[1] * state[1].0, &state[behind].1);
+    }
+}
+
+#[test]
+fn progress_never_goes_back() {
+    let shown = std::sync::Mutex::new(Vec::new());
+    let show = |p: f32, stage: &str| shown.lock().unwrap().push(((p * 100.0).round() as i32, stage.to_string()));
+    let both = BothAtOnce { shares: [0.6, 0.4], state: Default::default(), show: &show };
+    for (which, part, stage) in [(0, 0.1, "words"), (1, 0.5, "voices"), (0, 0.6, "words"), (0, 0.3, "words"), (0, 1.0, ""), (1, 1.0, "voices")] {
+        both.at(which, part, stage);
+    }
+    let shown = shown.into_inner().unwrap();
+    let expected = [(6, "words"), (26, "words"), (56, "voices"), (56, "voices"), (80, "voices"), (100, "voices")];
+    assert_eq!(shown, expected.map(|(p, s)| (p, s.to_string())));
+}
+
 /// Recognizes speech in `samples` (16 kHz mono) and, when asked, labels voices.
 /// `progress` receives this track's share of the work from 0 to 1.
 pub fn process_track(
@@ -162,11 +194,12 @@ pub fn process_track(
     let detailed = opts.separation == Separation::Detailed;
     let diarize_share = if detailed { 0.2 } else { 0.4 };
 
+    let both = BothAtOnce { shares: [asr_share, diarize_share], state: Default::default(), show: &progress };
     // Run ASR (Vulkan) and diarization (DirectML/CPU) concurrently when speaker identification is enabled.
     let (out, diarized) = if opts.identify {
         std::thread::scope(|s| -> Result<_> {
             let cancel_d = cancel.clone();
-            let progress_ref = &progress;
+            let both = &both;
             let diarize_handle = s.spawn(move || {
                 match diarize_audio(
                     samples,
@@ -174,16 +207,15 @@ pub fn process_track(
                     opts.cpu_threads,
                     opts.use_gpu,
                     cancel_d,
-                    |p, st| progress_ref(asr_share + p * diarize_share, st),
+                    |p, st| both.at(1, p, st),
                 ) {
                     Ok(found) => Ok(Some(found)),
                     Err(e) if e.is::<crate::diarize::NoSpeech>() => Ok(None),
                     Err(e) => Err(e),
                 }
             });
-            let asr_res = transcribe_audio(samples, cfg, cancel.clone(), |p, st| {
-                progress(p * asr_share, st)
-            });
+            let asr_res = transcribe_audio(samples, cfg, cancel.clone(), |p, st| both.at(0, p, st));
+            both.at(0, 1.0, "");
             let diarize_res = diarize_handle.join().unwrap();
             Ok((asr_res?, diarize_res?))
         })?
@@ -191,6 +223,8 @@ pub fn process_track(
         let out = transcribe_audio(samples, cfg, cancel.clone(), |p, s| progress(p * asr_share, s))?;
         (out, None)
     };
+
+    crate::engines::track_is_recognized();
 
     let words: Vec<WordTiming> = out
         .segments

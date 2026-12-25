@@ -124,7 +124,7 @@ fn decode_best(path: &Path, track_index: usize, ffmpeg_override: &str) -> Result
     match ffmpeg {
         Some(ffmpeg) if track_index > 0 || has_more_than_sound(path) => {
             let with_ffmpeg = || decode_via_ffmpeg(&ffmpeg, path, track_index);
-            match with_ffmpeg() {
+            match decode_in_parts(&ffmpeg, path, track_index).map_or_else(with_ffmpeg, Ok) {
                 // It can also stop at a damaged fragment without a word, or leave one out.
                 Ok(audio) if !audio.complained
                     && !mp4_is_damaged()
@@ -766,6 +766,107 @@ pub fn decode_via_ffmpeg(ffmpeg: &Path, path: &Path, track_index: usize) -> Resu
     read
 }
 
+/// Reads a long track of an MP4 file with several FFmpegs at once, each a part of it: decoding
+/// sound keeps only one core busy, and two hours take ten seconds. The parts overlap, and that has
+/// to sound the same in both. `None` if anything is unusual. Then one has to read it from start to end.
+fn decode_in_parts(ffmpeg: &Path, path: &Path, track_index: usize) -> Option<DecodedAudio> {
+    const SHORTEST_SECS: f64 = 120.0;
+    let layout = mp4::Layout::read(path).filter(|l| l.is_plain())?;
+    let secs = layout.sound_secs();
+    let parts = ((secs / SHORTEST_SECS) as usize).min((crate::compute::max_threads() / 2).clamp(1, 6));
+    if parts < 2 {
+        return None;
+    }
+    let length = (secs / parts as f64).ceil() as usize;
+    let read = |n: usize| {
+        let (from, to) = ((n * length).saturating_sub(OVERLAP_SECS), (n + 1) * length);
+        let (from, length) = (from.to_string(), (to - from).to_string());
+        // The last one reads whatever is left.
+        let look = ["-ss", &from, "-t", &length];
+        run_ffmpeg(ffmpeg, path, track_index, &look[..if n + 1 < parts { 4 } else { 2 }], &[])
+    };
+    let read = std::thread::scope(|s| {
+        let readers: Vec<_> = (0..parts).map(|n| s.spawn(move || read(n))).collect();
+        readers.into_iter().map(|r| r.join().ok()?.ok()).collect::<Option<Vec<_>>>()
+    })?;
+    let whole = join_parts(read, length);
+    if whole.is_none() {
+        tracing::info!("The parts of {} don't fit together. Reading it in one go", path.display());
+    }
+    whole
+}
+
+const OVERLAP_SECS: usize = 1;
+
+/// Parts of `length` seconds, each but the first with the last second of the one before it.
+fn join_parts(parts: Vec<DecodedAudio>, length: usize) -> Option<DecodedAudio> {
+    const RATE: usize = super::TARGET_SAMPLE_RATE as usize;
+    let last = parts.len().checked_sub(1)?;
+    let mut whole = DecodedAudio { samples: Vec::with_capacity(parts.iter().map(|p| p.samples.len()).sum()), warning: None, real_secs: 0.0, complained: false };
+    for (n, part) in parts.into_iter().enumerate() {
+        let overlap = if n > 0 { OVERLAP_SECS * RATE } else { 0 };
+        let fits = if n < last { part.samples.len() == length * RATE + overlap } else { part.samples.len() > overlap };
+        if !fits || part.complained || part.warning.is_some() {
+            return None;
+        }
+        let (again, new) = part.samples.split_at(overlap);
+        if !same_sound(&whole.samples[whole.samples.len() - overlap..], again) {
+            return None;
+        }
+        whole.samples.extend_from_slice(new);
+        whole.real_secs += part.real_secs - overlap as f64 / RATE as f64;
+    }
+    Some(whole)
+}
+
+/// Not to the last bit: a decoder makes up the noise that AAC only describes, and needs a moment
+/// to get going.
+fn same_sound(a: &[f32], b: &[f32]) -> bool {
+    let from = a.len() / 10;
+    let (mut off, mut size) = (0f64, 0f64);
+    for (a, b) in a[from..].iter().zip(&b[from..]) {
+        off += f64::from(a - b).powi(2);
+        size += f64::from(*a).powi(2);
+    }
+    off <= size * 0.05 + 1e-7 * a.len() as f64
+}
+
+#[test]
+fn parts_are_only_joined_where_they_fit() {
+    let sound: Vec<f32> = (0..35 * 16_000).map(|i| (i as f32 * 0.05).sin() * 0.3 + ((i * 7919) % 2000) as f32 / 20_000.0).collect();
+    let part = |from: usize, to: usize| DecodedAudio { samples: sound[from..to].to_vec(), warning: None, real_secs: (to - from) as f64 / 16e3, complained: false };
+    let s = 16_000;
+    let good = || vec![part(0, 10 * s), part(9 * s, 20 * s), part(19 * s, 35 * s)];
+    let whole = join_parts(good(), 10).unwrap();
+    assert!(whole.samples == sound && (whole.real_secs - 35.0).abs() < 1e-9);
+    let spoiled = |spoil: &dyn Fn(&mut Vec<DecodedAudio>)| { let mut p = good(); spoil(&mut p); join_parts(p, 10).is_none() };
+    assert!(spoiled(&|p| p[1] = part(9 * s + 8, 20 * s + 8)), "half a millisecond late");
+    assert!(spoiled(&|p| p[0] = part(0, 10 * s - 1)), "one sample short");
+    assert!(spoiled(&|p| p[2] = part(19 * s, 20 * s)), "nothing new in the last one");
+    assert!(spoiled(&|p| p[1].complained = true));
+    assert!(spoiled(&|p| p[1].warning = Some("It is damaged".into())));
+}
+
+/// A long recording comes out the same in parts as in one go.
+#[test]
+#[ignore = "needs FFmpeg in SPEECH_MODELS_DIR and MEASURE_VIDEO, an MP4 of more than 4 minutes"]
+fn a_real_recording_is_the_same_in_parts() {
+    let (path, ffmpeg) = (std::path::PathBuf::from(std::env::var_os("MEASURE_VIDEO").unwrap()), find_ffmpeg("").unwrap());
+    for track in 0..2 {
+        let started = std::time::Instant::now();
+        let parts = decode_in_parts(&ffmpeg, &path, track).expect("the parts fit together");
+        let fast = started.elapsed().as_secs_f64();
+        let whole = decode_via_ffmpeg(&ffmpeg, &path, track).unwrap();
+        let slow = started.elapsed().as_secs_f64() - fast;
+        let (a, b) = (&parts.samples, &whole.samples);
+        assert_eq!(a.len(), b.len());
+        let differ = a.iter().zip(b).filter(|(a, b)| (*a - *b).abs() > 2.0 / 32768.0).count();
+        println!("track {track}: {:.0} s of audio, in parts {fast:.2} s, in one go {slow:.2} s, {differ} of {} samples differ", a.len() as f64 / 16e3, a.len());
+        assert!(a.chunks(16_000).zip(b.chunks(16_000)).all(|(a, b)| same_sound(a, b)));
+        assert!((parts.real_secs - whole.real_secs).abs() < 0.1);
+    }
+}
+
 /// With options for the input, and what else to read from it.
 fn run_ffmpeg(ffmpeg: &Path, path: &Path, track_index: usize, look: &[&str], beside: &[&str]) -> Result<DecodedAudio> {
     // Matroska keeps the time of every piece of audio, which a WAV can't.
@@ -793,6 +894,8 @@ fn run_ffmpeg(ffmpeg: &Path, path: &Path, track_index: usize, look: &[&str], bes
     read.file_start = 0.0;
     // It reads on after damage and still reports success. Only its messages tell.
     let complained = !messages.is_empty();
+    // Of a part nothing else is used then, and the rest of this is about the whole file.
+    anyhow::ensure!(!complained || !look.contains(&"-ss"), "FFmpeg read a part with flaws: {}", messages[0]);
     let decoded_secs = read.audio.secs + read.place().added();
     read.damaged = complained;
     if complained {

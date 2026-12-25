@@ -84,6 +84,21 @@ pub fn language_label(code: &str) -> &'static str {
         .unwrap_or("Auto-Detect")
 }
 
+pub use onnx_asr::parakeet_on_card::{track_is_recognized, Ready};
+
+/// Starts to get the model ready on the graphics card, where that takes a while. Call it before
+/// reading the audio of that many tracks, and keep what it returns until they are done: they
+/// share the model. [`crate::pipeline::process_track`] says when it is done with one. Call
+/// [`track_is_recognized`] for a track that turns out to be empty.
+/// Whatever goes wrong here shows, or gets around, in [`transcribe_audio`].
+pub fn prepare(cfg: &TranscriptionConfig, tracks: usize) -> Option<Ready> {
+    if cfg.backend != AsrBackend::ParakeetOnnx {
+        return None;
+    }
+    let spec = find_spec(&cfg.model_id).filter(is_model_installed)?;
+    onnx_asr::parakeet_on_card::prepare(&model_dir_for(&spec), cfg, tracks)
+}
+
 pub fn transcribe_audio<F>(
     audio_16k: &[f32],
     cfg: &TranscriptionConfig,

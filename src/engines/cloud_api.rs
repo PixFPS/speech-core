@@ -257,7 +257,7 @@ where
     // gpt-transcribe replaced `language` with a list, and refuses requests that send both.
     let language_field = if model_name.starts_with("gpt-transcribe") { "languages[]" } else { "language" };
     let speech = if text_only && cfg.use_vad {
-        detect_speech_chunks(audio_16k, 28.0, 450, 250, cfg)
+        detect_speech_chunks(audio_16k, 28.0, 450, 250)
     } else {
         vec![SpeechChunk { start_sample: 0, end_sample: audio_16k.len() }]
     };

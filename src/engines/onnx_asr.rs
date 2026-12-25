@@ -1,4 +1,4 @@
-use crate::audio::vad::detect_speech_chunks;
+use crate::audio::vad::{detect_speech_chunks, SpeechChunk};
 use crate::audio::TARGET_SAMPLE_RATE;
 use crate::engines::whisper::estimate_word_timings;
 use crate::engines::{AsrSegment, TranscriptionConfig, TranscriptionOutput};
@@ -15,6 +15,9 @@ use std::f32::consts::PI;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+#[path = "parakeet_on_card.rs"]
+pub(super) mod parakeet_on_card;
 
 /// Moonshine Tiny / Base ONNX inference (variable-length audio encoder-decoder).
 pub fn transcribe_moonshine<F>(
@@ -46,7 +49,7 @@ where
         .collect();
 
     on_progress(0.08, "Finding speech...");
-    let chunks = detect_speech_chunks(audio_16k, 20.0, 400, 200, cfg);
+    let chunks = detect_speech_chunks(audio_16k, 20.0, 400, 200);
     let mut segments = Vec::new();
 
     for (idx, chunk) in chunks.iter().enumerate() {
@@ -253,6 +256,137 @@ fn ready_encoder(path: &Path, threads: usize, sample: Vec<f32>) -> std::sync::Mu
     std::sync::Mutex::new(rx)
 }
 
+/// One chunk while its words are looked for.
+struct Listening {
+    /// Its place among the chunks that were asked for.
+    row: usize,
+    t: usize,
+    symbols_at_t: usize,
+    last_token: i32,
+    /// Of the 2-layer LSTM, one layer after the other.
+    h: Vec<f32>,
+    c: Vec<f32>,
+}
+
+/// TDT greedy decoding. `steps` is how much the encoder made of each chunk, and `frame` writes its
+/// output at a step of a chunk. Returns each chunk's tokens with the step they were heard at.
+///
+/// Every step reads all 10 MB of the model. For one chunk per thread that is more than the memory
+/// can deliver, and ten threads are hardly faster than two. Chunks that go together share it.
+fn decode_tdt(
+    decoder_joint: &mut Session,
+    steps: &[usize],
+    enc_dim: usize,
+    frame: impl Fn(usize, usize, &mut [f32]),
+    vocab_size: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<Vec<(usize, i32)>>> {
+    const MAX_SYMBOLS_PER_STEP: usize = 10;
+    const DURATIONS: usize = 5; // 0 to 4 steps
+    const HIDDEN: usize = 640;
+    let blank_id = vocab_size.saturating_sub(1) as i32;
+    let best = |scores: &[f32]| {
+        scores
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+    };
+    let mut emitted: Vec<Vec<(usize, i32)>> = vec![Vec::new(); steps.len()];
+    let zeros = || vec![0.0f32; 2 * HIDDEN];
+    let mut active: Vec<Listening> = (0..steps.len())
+        .filter(|&row| steps[row] > 0)
+        .map(|row| Listening { row, t: 0, symbols_at_t: 0, last_token: blank_id, h: zeros(), c: zeros() })
+        .collect();
+
+    while !active.is_empty() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("Transcription canceled"));
+        }
+        let n = active.len();
+        let mut enc_t = Array3::<f32>::zeros((n, enc_dim, 1));
+        let mut h = Array3::<f32>::zeros((2, n, HIDDEN));
+        let mut c = Array3::<f32>::zeros((2, n, HIDDEN));
+        for (i, chunk) in active.iter().enumerate() {
+            frame(chunk.row, chunk.t, &mut enc_t.as_slice_mut().unwrap()[i * enc_dim..][..enc_dim]);
+            for (all, own) in [(&mut h, &chunk.h), (&mut c, &chunk.c)] {
+                for (layer, own) in own.chunks_exact(HIDDEN).enumerate() {
+                    all.as_slice_mut().unwrap()[(layer * n + i) * HIDDEN..][..HIDDEN].copy_from_slice(own);
+                }
+            }
+        }
+        let targets = Array2::from_shape_vec((n, 1), active.iter().map(|chunk| chunk.last_token).collect())?;
+        let target_len = Array1::from_vec(vec![1i32; n]);
+
+        let out = decoder_joint.run(ort::inputs![
+            "encoder_outputs" => TensorRef::from_array_view(&enc_t)?,
+            "targets" => TensorRef::from_array_view(&targets)?,
+            "target_length" => TensorRef::from_array_view(&target_len)?,
+            "input_states_1" => TensorRef::from_array_view(&h)?,
+            "input_states_2" => TensorRef::from_array_view(&c)?
+        ])?;
+        let (_, logits) = out[0].try_extract_tensor::<f32>()?;
+        let (_, new_h) = out[2].try_extract_tensor::<f32>()?;
+        let (_, new_c) = out[3].try_extract_tensor::<f32>()?;
+        if logits.len() < n * vocab_size || new_h.len() != h.len() || new_c.len() != c.len() {
+            return Err(anyhow!("Unexpected results of the model's decoder"));
+        }
+
+        for ((i, chunk), logits) in active.iter_mut().enumerate().zip(logits.chunks_exact(logits.len() / n)) {
+            let best_tok = best(&logits[..vocab_size]).map_or(blank_id, |i| i as i32);
+            let skip = logits.get(vocab_size..vocab_size + DURATIONS).and_then(best).unwrap_or(1);
+            if best_tok == blank_id {
+                chunk.t += skip.max(1);
+                chunk.symbols_at_t = 0;
+                continue;
+            }
+            emitted[chunk.row].push((chunk.t, best_tok));
+            chunk.last_token = best_tok;
+            for (new, own) in [(new_h, &mut chunk.h), (new_c, &mut chunk.c)] {
+                for (layer, own) in own.chunks_exact_mut(HIDDEN).enumerate() {
+                    own.copy_from_slice(&new[(layer * n + i) * HIDDEN..][..HIDDEN]);
+                }
+            }
+            chunk.symbols_at_t = if skip == 0 { chunk.symbols_at_t + 1 } else { 0 };
+            chunk.t += skip;
+            if chunk.symbols_at_t >= MAX_SYMBOLS_PER_STEP {
+                chunk.t += 1;
+                chunk.symbols_at_t = 0;
+            }
+        }
+        active.retain(|chunk| chunk.t < steps[chunk.row]);
+    }
+    Ok(emitted)
+}
+
+/// The words of one chunk, unless nothing was said.
+fn to_segment(emitted: Vec<(usize, i32)>, vocab: &[String], chunk: &SpeechChunk) -> Option<AsrSegment> {
+    const STEP_SECS: f64 = 0.08; // 8x subsampling * 10ms hop
+    let offset = chunk.start_secs();
+    let mut words: Vec<WordTiming> = Vec::new();
+    let mut full_text = String::new();
+    for (step, tok_id) in emitted {
+        let piece = vocab.get(tok_id as usize).map(String::as_str).unwrap_or("");
+        let start = offset + step as f64 * STEP_SECS;
+        let end = start + 0.16;
+        let begins_word = piece.strip_prefix('\u{2581}');
+        if begins_word.is_some() && !full_text.is_empty() {
+            full_text.push(' ');
+        }
+        let text = begins_word.unwrap_or(piece);
+        full_text.push_str(text);
+        match words.last_mut() {
+            Some(last) if begins_word.is_none() => {
+                last.text.push_str(text);
+                last.end = end;
+            }
+            _ => words.push(WordTiming { start, end, text: text.to_string(), probability: None }),
+        }
+    }
+    let text = full_text.trim().to_string();
+    (!text.is_empty()).then(|| AsrSegment { start: chunk.start_secs(), end: chunk.end_secs(), text, words })
+}
+
 /// NVIDIA Parakeet TDT 0.6B v2 ONNX inference (NeMo 128-mel log-filterbank + FastConformer + TDT decoder).
 pub fn transcribe_parakeet<F>(
     audio_16k: &[f32],
@@ -268,8 +402,9 @@ where
     if audio_16k.is_empty() {
         return Err(anyhow!("Audio is empty"));
     }
+    let started = std::time::Instant::now();
     on_progress(0.03, &format!("Detecting speech chunks for {model_name}..."));
-    let chunks = detect_speech_chunks(audio_16k, 30.0, 450, 250, cfg);
+    let chunks = detect_speech_chunks(audio_16k, 30.0, 450, 250);
     if chunks.is_empty() {
         on_progress(0.98, "Done");
         return Ok(TranscriptionOutput {
@@ -281,19 +416,35 @@ where
     }
 
     let vocab = load_vocab_txt(&model_dir.join("vocab.txt"))?;
-    let blank_id = (vocab.len().saturating_sub(1)) as i32;
     let vocab_size = vocab.len();
-    let durations: [usize; 5] = [0, 1, 2, 3, 4];
 
     let (enc_path, use_fp16) = parakeet_encoder(model_dir, cfg.use_gpu);
+    let heard = started.elapsed();
+    // With less than about 3 minutes of speech, the processor alone is done sooner than a card that
+    // nobody got ready. The live preview comes here every few seconds.
+    let long = chunks.len() > 6;
+    let card = parakeet_on_card::get(&enc_path, cfg, long);
+    let patience = std::time::Duration::from_secs(if long { 15 } else { 5 });
+    let (encoder, is_late) = match &card {
+        Some(card) => card.wait(patience, &cancel)?,
+        None => (None, false),
+    };
+    if let Some(encoder) = encoder {
+        if std::env::var_os("SPEECH_TIMING").is_some() {
+            eprintln!("[TIMING] parakeet: speech found after {:.2}s, encoder ready after {:.2}s", heard.as_secs_f64(), started.elapsed().as_secs_f64());
+        }
+        let segments = parakeet_on_card::transcribe(audio_16k, &chunks, &encoder, model_dir, &vocab, &cancel, on_progress)?;
+        on_progress(0.98, "Done");
+        return Ok(TranscriptionOutput { segments, detected_language: Some("en".to_string()), model_label: model_name.to_string(), corrections: Vec::new() });
+    }
     // Fan out independent VAD chunks across parallel workers (work-stealing).
     // Cap FP16 CUDA sessions to 2 per track (~5.5 GB total across 2 tracks) so VRAM never spills.
     let max_w = if use_fp16 { 2 } else { 4 };
     // A graphics card needs from a second up to a minute until it is ready, depending on what the
     // driver still has from last time. The processor begins right away and the card takes over.
-    // With less than about 3 minutes of speech, the processor alone is done sooner.
-    let on_card = chunks.len() > 6 && crate::compute::expected_backend(&enc_path, cfg.use_gpu) != "CPU";
-    let n_workers = if on_card {
+    let late = card.as_ref().filter(|_| long && is_late);
+    let on_card = long && late.is_none() && crate::compute::expected_backend(&enc_path, cfg.use_gpu) != "CPU";
+    let n_workers = if on_card || late.is_some() {
         1
     } else if chunks.len() >= 2 {
         (crate::compute::max_threads() / 4).clamp(1, max_w).min(chunks.len())
@@ -306,7 +457,7 @@ where
     let total_chunks = chunks.len();
     on_progress(
         0.10,
-        &format!("Parakeet · {} parallel workers · 0/{total_chunks}", n_workers + usize::from(on_card)),
+        &format!("Parakeet · {} parallel workers · 0/{total_chunks}", n_workers + usize::from(on_card || late.is_some())),
     );
 
     let ready = on_card.then(|| {
@@ -314,11 +465,11 @@ where
         ready_encoder(&enc_path, cfg.cpu_threads, audio_16k[longest.start_sample..longest.end_sample.min(audio_16k.len())].to_vec())
     });
     let card_works = AtomicBool::new(false);
+    let takes_over = std::sync::Mutex::new(None);
     let work = |mut encoder: Session, on_card: bool| -> Result<Vec<(usize, AsrSegment)>> {
         let mut decoder_joint =
             create_ort_session(&model_dir.join("decoder_joint-model.int8.onnx"), 1, false)?;
         let mut local_segments = Vec::new();
-        let frame_step_secs = 0.08; // 8x subsampling * 10ms hop
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -350,133 +501,10 @@ where
             // Without what was heard in the padding.
             let enc_len = enc_out[1].try_extract_tensor::<i64>()?.1.first().map_or(enc_width, |&n| (n as usize).min(enc_width));
 
-            // TDT greedy decoding with 2-layer LSTM state (2, 1, 640)
-            let mut h = Array3::<f32>::zeros((2, 1, 640));
-            let mut c = Array3::<f32>::zeros((2, 1, 640));
-            let mut last_token = blank_id;
-            let mut t = 0usize;
-            let mut symbols_at_t = 0usize;
-            const MAX_SYMBOLS_PER_STEP: usize = 10;
-            let mut emitted: Vec<(usize, i32)> = Vec::new();
-
-            while t < enc_len {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(anyhow!("Transcription canceled"));
-                }
-                let mut enc_frame = vec![0.0f32; enc_dim];
-                for d in 0..enc_dim {
-                    enc_frame[d] = enc_data[d * enc_width + t];
-                }
-                let enc_t = Array3::from_shape_vec((1, enc_dim, 1), enc_frame)?;
-                let targets = Array2::from_shape_vec((1, 1), vec![last_token])?;
-                let target_len = Array1::from_vec(vec![1i32]);
-
-                let out = decoder_joint.run(ort::inputs![
-                    "encoder_outputs" => TensorRef::from_array_view(&enc_t)?,
-                    "targets" => TensorRef::from_array_view(&targets)?,
-                    "target_length" => TensorRef::from_array_view(&target_len)?,
-                    "input_states_1" => TensorRef::from_array_view(&h)?,
-                    "input_states_2" => TensorRef::from_array_view(&c)?
-                ])?;
-
-                let (_, logits) = out[0].try_extract_tensor::<f32>()?;
-                let tok_logits = &logits[..vocab_size.min(logits.len())];
-                let dur_logits = if logits.len() >= vocab_size + durations.len() {
-                    &logits[vocab_size..vocab_size + durations.len()]
-                } else {
-                    &[]
-                };
-
-                let best_tok = tok_logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                    .map(|(i, _)| i as i32)
-                    .unwrap_or(blank_id);
-
-                let best_dur_idx = dur_logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                    .map(|(i, _)| i)
-                    .unwrap_or(1);
-                let skip = durations.get(best_dur_idx).copied().unwrap_or(1);
-
-                if best_tok != blank_id {
-                    emitted.push((t, best_tok));
-                    last_token = best_tok;
-                    if let Ok((_, h_new)) = out[2].try_extract_tensor::<f32>() {
-                        if h_new.len() == h.len() {
-                            h.as_slice_mut().unwrap().copy_from_slice(h_new);
-                        }
-                    }
-                    if let Ok((_, c_new)) = out[3].try_extract_tensor::<f32>() {
-                        if c_new.len() == c.len() {
-                            c.as_slice_mut().unwrap().copy_from_slice(c_new);
-                        }
-                    }
-                    if skip == 0 {
-                        symbols_at_t += 1;
-                        if symbols_at_t >= MAX_SYMBOLS_PER_STEP {
-                            t += 1;
-                            symbols_at_t = 0;
-                        }
-                    } else {
-                        t += skip;
-                        symbols_at_t = 0;
-                    }
-                } else {
-                    t += skip.max(1);
-                    symbols_at_t = 0;
-                }
-            }
-
-            if !emitted.is_empty() {
-                let offset = chunk.start_secs();
-                let mut words: Vec<WordTiming> = Vec::new();
-                let mut full_text = String::new();
-                for (frame_t, tok_id) in emitted {
-                    let piece = vocab.get(tok_id as usize).map(String::as_str).unwrap_or("");
-                    let w_start = offset + frame_t as f64 * frame_step_secs;
-                    let w_end = w_start + 0.16;
-                    if let Some(stripped) = piece.strip_prefix('\u{2581}') {
-                        if !full_text.is_empty() {
-                            full_text.push(' ');
-                        }
-                        full_text.push_str(stripped);
-                        words.push(WordTiming {
-                            start: w_start,
-                            end: w_end,
-                            text: stripped.to_string(),
-                            probability: None,
-                        });
-                    } else {
-                        full_text.push_str(piece);
-                        if let Some(last) = words.last_mut() {
-                            last.text.push_str(piece);
-                            last.end = w_end;
-                        } else {
-                            words.push(WordTiming {
-                                start: w_start,
-                                end: w_end,
-                                text: piece.to_string(),
-                                probability: None,
-                            });
-                        }
-                    }
-                }
-                let text = full_text.trim().to_string();
-                if !text.is_empty() {
-                    local_segments.push((
-                        idx,
-                        AsrSegment {
-                            start: chunk.start_secs(),
-                            end: chunk.end_secs(),
-                            text,
-                            words,
-                        },
-                    ));
-                }
+            let frame = |_, t: usize, out: &mut [f32]| out.iter_mut().enumerate().for_each(|(d, v)| *v = enc_data[d * enc_width + t]);
+            let emitted = decode_tdt(&mut decoder_joint, &[enc_len], enc_dim, frame, vocab_size, &cancel)?.remove(0);
+            if let Some(segment) = to_segment(emitted, &vocab, chunk) {
+                local_segments.push((idx, segment));
             }
 
             done_count.fetch_add(1, Ordering::Relaxed);
@@ -505,6 +533,22 @@ where
                 Ok(Vec::new())
             }));
         }
+        if let Some(late) = late {
+            handles.push(s.spawn(|| {
+                while next_idx.load(Ordering::Relaxed) < total_chunks {
+                    match late.wait(std::time::Duration::ZERO, &cancel)? {
+                        (Some(encoder), _) => {
+                            *takes_over.lock().unwrap() = Some(encoder);
+                            card_works.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        (None, true) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                        (None, false) => break,
+                    }
+                }
+                Ok(Vec::new())
+            }));
+        }
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
@@ -513,7 +557,12 @@ where
         indexed_segments.extend(res?);
     }
     indexed_segments.sort_by_key(|(idx, _)| *idx);
-    let segments: Vec<AsrSegment> = indexed_segments.into_iter().map(|(_, s)| s).collect();
+    let mut segments: Vec<AsrSegment> = indexed_segments.into_iter().map(|(_, s)| s).collect();
+    let rest = &chunks[next_idx.load(Ordering::Relaxed).min(total_chunks)..];
+    if let Some(encoder) = takes_over.into_inner().unwrap().filter(|_| !rest.is_empty()) {
+        tracing::info!("The graphics card takes over with {} of {total_chunks} chunks left", rest.len());
+        segments.extend(parakeet_on_card::transcribe(audio_16k, rest, &encoder, model_dir, &vocab, &cancel, on_progress)?);
+    }
 
     on_progress(0.98, "Done");
     Ok(TranscriptionOutput {
@@ -537,6 +586,11 @@ fn load_vocab_txt(path: &Path) -> Result<Vec<String>> {
     }
     entries.sort_by_key(|(i, _)| *i);
     Ok(entries.into_iter().map(|(_, t)| t).collect())
+}
+
+/// How many frames `compute_nemo_log_mel_128` makes of that many samples.
+fn mel_frames(samples: usize) -> usize {
+    (samples + 512 - 400) / 160 + 1
 }
 
 /// Computes NeMo-compatible 128-bin log-mel spectrogram with per-feature normalization, shape (128, T).
@@ -564,15 +618,16 @@ fn compute_nemo_log_mel_128(audio: &[f32]) -> Array2<f32> {
         .collect();
 
     let mel_fb = build_mel_filterbank(n_mels, n_fft, sr, 0.0, sr * 0.5);
+    // Each filter only covers a few bins. Adding the zeros of the others changes nothing.
+    let covered: Vec<_> = mel_fb.iter().map(|row| {
+        let start = row.iter().position(|&v| v > 0.0).unwrap_or(0);
+        start..row.iter().rposition(|&v| v > 0.0).map_or(start, |i| i + 1)
+    }).collect();
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(n_fft);
 
     let pad = n_fft / 2;
-    let n_frames = if pre.len() + 2 * pad >= win_len {
-        (pre.len() + 2 * pad - win_len) / hop_len + 1
-    } else {
-        0
-    };
+    let n_frames = mel_frames(pre.len());
 
     let mut out = Array2::<f32>::zeros((n_mels, n_frames));
     let mut buf = vec![Complex::new(0.0f32, 0.0f32); n_fft];
@@ -601,7 +656,7 @@ fn compute_nemo_log_mel_128(audio: &[f32]) -> Array2<f32> {
         for m in 0..n_mels {
             let mut sum = 0.0f32;
             let row = &mel_fb[m];
-            for k in 0..n_bins {
+            for k in covered[m].clone() {
                 sum += row[k] * power[k];
             }
             out[(m, frame_i)] = (sum + 1e-5).ln();

@@ -431,6 +431,20 @@ impl Layout {
         self.tracks.values().any(|t| t.kind == *b"vide") || self.tracks.values().filter(|t| t.kind == *b"soun").count() > 1
     }
 
+    /// Whether everything is there and every track simply plays from its start to its end, the
+    /// sound from the start of the file on.
+    pub fn is_plain(&self) -> bool {
+        let start = self.file_start();
+        let begins_late = |t: &TrackTimes| t.kind == *b"soun" && t.delay + t.first.unwrap_or(0) as f64 / t.timescale as f64 - start > 0.001;
+        !self.tracks.values().any(begins_late) && self.damaged_at.is_none() && self.patches.is_empty() && self.end == self.len && self.tracks.values().all(|t| t.jumps.is_empty() && t.edits.is_empty())
+    }
+
+    /// How long all of its sound tracks go on, in seconds. A track without any sound doesn't count.
+    pub fn sound_secs(&self) -> f64 {
+        let ends = self.tracks.values().filter(|t| t.kind == *b"soun" && t.actual > 0).map(|t| t.delay + t.actual as f64 / t.timescale as f64);
+        (ends.fold(f64::MAX, f64::min) - self.file_start()).max(0.0)
+    }
+
     /// The pieces of a track to play, by the time since the start of the file. Empty if that is
     /// all of it.
     pub fn edits(&self, track: u32) -> Vec<Edit> {

@@ -28,6 +28,8 @@ fn time_and_findings_of_a_model() {
     };
     let rounds: usize = std::env::var("MEASURE_ROUNDS").map_or(1, |n| n.parse().unwrap());
     for round in 1..=rounds {
+        // As the app does it, except that no audio has to be read meanwhile.
+        let _ready = std::env::var_os("MEASURE_READY").and_then(|_| prepare(&cfg, 1)).inspect(|_| std::thread::sleep(std::time::Duration::from_secs(4)));
         let (started, stop) = (Instant::now(), Arc::new(AtomicBool::new(false)));
         let said = |out: TranscriptionOutput| out.segments.iter().map(|s| s.text.trim()).collect::<Vec<_>>().join(" ");
         let found = if model == Path::new("voices") {
