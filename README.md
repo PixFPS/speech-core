@@ -68,7 +68,7 @@ An ignored test writes Fast and Detailed results for a local recording, so an en
 ~~~powershell
 $env:SPEECH_MODELS_DIR = "$env:LOCALAPPDATA\verbatim\Verbatim\data\models"
 $env:VERBATIM_TEST_WAV = 'D:\clip.wav'
-$env:VERBATIM_BASELINE_OUT = 'D:\baseline\after'
+$env:VERBATIM_BASELINE_OUT = "$env:TEMP\baseline\after"
 cargo test --release pipeline_baseline -- --ignored
 ~~~
 
