@@ -530,6 +530,14 @@ pub fn find_spec(id: &str) -> Option<ModelSpec> {
     catalog().into_iter().find(|m| m.id == id)
 }
 
+/// An installed Whisper model for tests with real speech, the offered ones first.
+#[cfg(test)]
+pub fn installed_whisper() -> ModelSpec {
+    let mut all = catalog();
+    all.sort_by_key(|m| OFFERED_MODEL_IDS.iter().position(|id| *id == m.id).unwrap_or(usize::MAX));
+    all.into_iter().find(|m| m.backend == Some(AsrBackend::WhisperCpp) && is_model_installed(m)).expect("a Whisper model in SPEECH_MODELS_DIR")
+}
+
 /// Check only the application model folder.
 pub fn is_model_installed(spec: &ModelSpec) -> bool {
     if spec.id == FFMPEG_ID {

@@ -961,10 +961,18 @@ fn sustained_overlap_keeps_a_brief_second_voice() -> Result<()> {
     Ok(())
 }
 
+/// VOICE_CACHE is a saved `*.diarize_cache.json`. Without one, VERBATIM_TEST_WAV is listened to: only
+/// a set number of speakers leaves a cache.
 #[test]
-#[ignore = "requires a local diarization cache"]
+#[ignore = "requires VOICE_CACHE, or the speaker models and VERBATIM_TEST_WAV"]
 fn replay_voice_cache() -> Result<()> {
-    let cache: DiarizeCache = serde_json::from_slice(&std::fs::read(std::env::var("VOICE_CACHE")?)?)?;
+    let cache: DiarizeCache = match std::env::var("VOICE_CACHE") {
+        Ok(file) => serde_json::from_slice(&std::fs::read(file)?)?,
+        Err(_) => {
+            let audio = crate::audio::decode_wav_to_16k_mono(std::path::Path::new(&std::env::var("VERBATIM_TEST_WAV")?))?;
+            diarize_audio(&audio, 2, crate::compute::default_threads(), true, Default::default(), |_, _| {})?.1
+        }
+    };
     let spans = cluster_from_cache(&cache, 0, DEFAULT_VOICE_DISTANCE)?;
     let voices: std::collections::HashSet<_> = spans.iter().map(|s| s.speaker).collect();
     eprintln!("Detected {} voices", voices.len());

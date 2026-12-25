@@ -340,7 +340,7 @@ fn detailed_local_audio() -> Result<()> {
     let audio = crate::audio::decode_wav_to_16k_mono(Path::new(&path))?;
     let cfg = TranscriptionConfig {
         backend: AsrBackend::WhisperCpp,
-        model_id: "whisper-distil-large-v3".into(),
+        model_id: crate::models::installed_whisper().id.into(),
         language: "en".into(),
         translate: false,
         initial_prompt: String::new(),

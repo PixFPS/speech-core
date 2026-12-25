@@ -32,6 +32,8 @@ $env:CMAKE_GENERATOR = 'Ninja'
 cargo test --release --locked
 ~~~
 
+This leaves out the tests that need models, a graphics card, FFmpeg, sound or the internet. `./slow-tests.ps1` runs those too, in PowerShell 7. It uses the models Verbatim installed, without changing them, makes its own test speech with the voices of Windows, and says for each group what passed, failed or could not run and why.
+
 In a deeply nested folder, Whisper's build can pass Windows' 260 character path limit. If it stops with "cannot find the path specified", set `CARGO_TARGET_DIR` to a short folder.
 
 Before pushing, run `./check-public.ps1`. It looks for private paths, keys and recordings among the tracked files and in everything not pushed yet.
@@ -63,7 +65,7 @@ Before pushing, run `./check-public.ps1`. It looks for private paths, keys and r
 
 ## Comparing results across changes
 
-An ignored test writes Fast and Detailed results for a local recording, so an engine change can be compared with the rows from before it. It uses Distil-Whisper Large v3 and the speaker models from `SPEECH_MODELS_DIR`.
+An ignored test writes Fast and Detailed results for a local recording, so an engine change can be compared with the rows from before it. It uses a Whisper model and the speaker models from `SPEECH_MODELS_DIR`.
 
 ~~~powershell
 $env:SPEECH_MODELS_DIR = "$env:LOCALAPPDATA\verbatim\Verbatim\data\models"
