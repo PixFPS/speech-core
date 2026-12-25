@@ -49,7 +49,7 @@ Before pushing, run `./check-public.ps1`. It looks for private paths, keys and r
 | `compute` | GPU and CPU settings, thread budget and ONNX sessions that fall back to CPU and remember what a graphics card can't run or gets wrong (`graphics-card.json` in the model folder). |
 | `wordpacks` | Word packs: JSON lists of names and terms that correct the text after recognition, for every engine. The format is described in [Verbatim's README](https://github.com/PixFPS/Verbatim#word-packs). |
 | `features` | Mel filter banks and speaker embedding features. |
-| `models` | The model catalog, model folder, hash-checked downloads and install hints. |
+| `models` | The model catalog, model folder, hash-checked downloads that go on after an interruption, and install hints. |
 | `http` | `client_builder`, the one setup for every download and API call. Clients made directly with `reqwest` panic, because it is built without a default TLS provider. |
 | `types` | `TranscriptRow`, `WordTiming` and `ApiProfile`. |
 

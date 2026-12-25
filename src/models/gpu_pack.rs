@@ -14,7 +14,7 @@
 //! ONNX Runtime loads its providers from the folder of the executable that links
 //! it, so the two provider DLLs are also copied next to the app. cuBLAS and cuDNN
 //! stay in the model folder and are found through `PATH`.
-use super::download::DownloadProgress;
+use super::download::{wait_after, DownloadProgress, TRIES};
 use super::models_dir;
 use super::part_file::PartFile;
 use crate::http::{Kind, Problem};
@@ -386,13 +386,13 @@ fn get_range(
     Ok(reply.headers.get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(parse_total))
 }
 
-/// Tries up to four times, waiting a little longer each time, while `again` says that it can help.
+/// Tries as often as other downloads, waiting longer each time, while `again` says that it can help.
 fn retry<T>(cancel: &AtomicBool, again: impl Fn(&io::Error) -> bool, mut what: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut attempt = 1;
     loop {
         match what() {
-            Err(e) if attempt < 4 && !cancel.load(Ordering::Relaxed) && again(&e) => {
-                crate::http::pause(std::time::Duration::from_secs(attempt), cancel);
+            Err(e) if attempt < TRIES && !cancel.load(Ordering::Relaxed) && again(&e) => {
+                crate::http::pause(wait_after(attempt), cancel);
                 attempt += 1;
             }
             result => return result,
@@ -1025,8 +1025,7 @@ fn a_range_that_never_ends_is_cut_off() {
     assert!(got <= CHUNK, "1 KB was asked for, {} MB were kept in memory", got >> 20);
 }
 
-/// Every later part of the pack is tried four times. The very first request, for the size, only once,
-/// so one busy answer ends the whole install.
+/// The very first request, for the size, is tried again like every later part of the pack.
 #[test]
 fn one_busy_answer_at_the_start_does_not_end_the_install() {
     use std::io::Write;

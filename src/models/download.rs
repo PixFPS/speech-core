@@ -1,9 +1,9 @@
 use crate::http::{self, Kind, Problem};
-use crate::models::part_file::PartFile;
+use crate::models::part_file::{Origin, PartFile};
 use crate::models::{find_spec, model_file_present, models_dir, ModelSpec, FFMPEG_ID, REQUIRED_MODEL_IDS};
 use anyhow::{anyhow, Context, Result};
 use reqwest::blocking::Client;
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
+use reqwest::header::{HeaderMap, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
 use reqwest::StatusCode;
 use std::collections::VecDeque;
 use std::fs::{self, File};
@@ -138,32 +138,36 @@ where
             fs::create_dir_all(parent).context("Could not create the models folder")?;
         }
 
-        let started = Instant::now();
         let mut last_emit = Instant::now();
-        let mut part = PartFile::create(&target).context(WRITE)?;
-        let progress = |bytes_done: u64, bytes_total| DownloadProgress {
-            model_id: spec.id.to_string(),
-            file_index: idx + 1,
-            file_count: total_files,
-            bytes_done,
-            bytes_total,
-            speed_mb_s: (bytes_done as f64 / (1024.0 * 1024.0)) / started.elapsed().as_secs_f64().max(0.001),
+        // What was here before says nothing about the speed.
+        let mut began: Option<(u64, Instant)> = None;
+        let mut progress = |bytes_done: u64, bytes_total| {
+            let (before, started) = match began {
+                Some(began) if began.0 <= bytes_done => began,
+                _ => *began.insert((bytes_done, Instant::now())),
+            };
+            DownloadProgress {
+                model_id: spec.id.to_string(),
+                file_index: idx + 1,
+                file_count: total_files,
+                bytes_done,
+                bytes_total,
+                speed_mb_s: (bytes_done.saturating_sub(before) as f64 / (1024.0 * 1024.0)) / started.elapsed().as_secs_f64().max(0.001),
+            }
         };
-        let total_bytes = fetch(client, file_spec.url, &mut part, cancel, |done, total| {
+        let pin = PINNED.iter().find(|(path, _)| *path == file_spec.relative_path).map(|(_, hash)| *hash);
+        let mut part = fetch_checked(client, file_spec.url, &target, pin.or(spec.archive_sha256), u64::MAX, cancel, |done, total| {
+            let now = progress(done, total);
             if last_emit.elapsed().as_millis() >= 120 {
-                on_progress(progress(done, total));
+                on_progress(now);
                 last_emit = Instant::now();
             }
         })?;
         let downloaded = part.size();
-        if downloaded <= 1024 || total_bytes.is_some_and(|len| len != downloaded) {
-            return Err(anyhow!("Incomplete model download"));
-        }
-        let pin = PINNED.iter().find(|(path, _)| *path == file_spec.relative_path).map(|(_, hash)| *hash);
-        part.check(pin.or(spec.archive_sha256))?;
         if let Some(dir) = spec.archive_extract_dir {
             // Unpacked while nobody else can change the checked archive, which then goes.
             extract_named_files(part.path(), &root.join(dir), spec.archive_files)?;
+            part.discard();
             let _ = fs::remove_file(&target);
         } else {
             part.install(&target)?;
@@ -173,18 +177,81 @@ where
     Ok(())
 }
 
-/// How often a download may fail without getting further.
-const TRIES: u32 = 5;
+/// Downloads one file of up to `limit` bytes and gives it its name once it was checked. If it is
+/// interrupted, the next call goes on where it stopped. A canceled one leaves nothing.
+pub fn download_file(
+    client: &Client,
+    url: &str,
+    target: &Path,
+    sha256: &str,
+    limit: u64,
+    cancel: &AtomicBool,
+    on_data: impl FnMut(u64, Option<u64>),
+) -> Result<()> {
+    fetch_checked(client, url, target, Some(sha256), limit, cancel, on_data)?.install(target)
+}
 
-/// Which file the server sent: its mark for this version of it, and its size.
-type Version = (HeaderValue, u64);
+fn fetch_checked(
+    client: &Client,
+    url: &str,
+    target: &Path,
+    sha256: Option<&str>,
+    limit: u64,
+    cancel: &AtomicBool,
+    on_data: impl FnMut(u64, Option<u64>),
+) -> Result<PartFile> {
+    let mut part = PartFile::open(target, url, cancel).context(WRITE)?;
+    let total = match fetch(client, url, &mut part, limit, cancel, on_data) {
+        Ok(total) => total,
+        Err(e) => {
+            // On a full disk it gives its space back, or nothing else could be saved either.
+            if cancel.load(Ordering::Relaxed) || disk_full(&e) {
+                part.discard();
+            }
+            return Err(e);
+        }
+    };
+    if part.size() <= 1024 || total.is_some_and(|len| len != part.size()) {
+        part.discard();
+        return Err(anyhow!("The download is incomplete"));
+    }
+    part.check(sha256)?;
+    Ok(part)
+}
+
+fn disk_full(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    error.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), StorageFull | QuotaExceeded)))
+}
+
+#[test]
+fn a_full_disk_is_told_from_other_errors() {
+    let failed = |code| Err::<(), _>(std::io::Error::from_raw_os_error(code)).context(WRITE).unwrap_err();
+    // ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL and ERROR_ACCESS_DENIED
+    assert_eq!([112, 39, 5].map(|code| disk_full(&failed(code))), [true, true, false]);
+}
+
+/// How often a download may fail without getting further.
+pub(super) const TRIES: u32 = 7;
+
+/// How long to wait after a number of failures. Together it is a minute, enough for Wi-Fi or a
+/// router to come back.
+pub(super) fn wait_after(failed: u32) -> Duration {
+    Duration::from_millis(if cfg!(test) { 20 } else { 1000 } << (failed - 1))
+}
 
 /// Fetches the file and returns its size, if the server says. After a lost connection it goes on
 /// where it stopped.
-fn fetch(client: &Client, url: &str, part: &mut PartFile, cancel: &AtomicBool, mut on_data: impl FnMut(u64, Option<u64>)) -> Result<Option<u64>> {
-    let (mut version, mut failed, mut reached) = (None, 0, 0);
+fn fetch(client: &Client, url: &str, part: &mut PartFile, limit: u64, cancel: &AtomicBool, mut on_data: impl FnMut(u64, Option<u64>)) -> Result<Option<u64>> {
+    if let Some(total) = part.origin().map(|origin| origin.total) {
+        on_data(part.size(), Some(total));
+        if part.size() == total {
+            return Ok(Some(total));
+        }
+    }
+    let (mut arrived, mut failed, mut reached) = (false, 0, part.size());
     loop {
-        let error = match fetch_rest(client, url, part, &mut version, cancel, &mut on_data) {
+        let error = match fetch_rest(client, url, part, limit, &mut arrived, cancel, &mut on_data) {
             Err(e) if e.downcast_ref::<Problem>().is_some_and(|p| p.kind == Kind::Passing) => e,
             done => return done,
         };
@@ -196,7 +263,7 @@ fn fetch(client: &Client, url: &str, part: &mut PartFile, cancel: &AtomicBool, m
             return Err(error);
         }
         tracing::warn!("{error:#}. Going on at {} bytes", part.size());
-        http::pause(Duration::from_secs(1 << (failed - 1)), cancel);
+        http::pause(wait_after(failed), cancel);
     }
 }
 
@@ -205,53 +272,60 @@ fn fetch_rest(
     client: &Client,
     url: &str,
     part: &mut PartFile,
-    version: &mut Option<Version>,
+    limit: u64,
+    arrived: &mut bool,
     cancel: &AtomicBool,
     on_data: &mut impl FnMut(u64, Option<u64>),
 ) -> Result<Option<u64>> {
     let from = part.size();
-    let rest = version.clone().filter(|_| from > 0);
+    let rest = part.origin().cloned().filter(|_| from > 0);
     let mut request = client.get(url);
-    if let Some((mark, _)) = &rest {
+    if let Some(origin) = &rest {
         // The server sends the whole file if it is another one by now.
-        request = request.header(RANGE, format!("bytes={from}-")).header(IF_RANGE, mark);
+        request = request.header(RANGE, format!("bytes={from}-")).header(IF_RANGE, &origin.mark);
     }
-    // Something has arrived before, so a connection is possible.
-    let lost = |p: Problem| if from > 0 && p.kind == Kind::Unreachable { Problem { kind: Kind::Passing, ..p } } else { p };
+    // Something has arrived just now, so a connection is possible.
+    let lost = |p: Problem| if *arrived && p.kind == Kind::Unreachable { Problem { kind: Kind::Passing, ..p } } else { p };
     let mut reply = http::send(request, cancel).map_err(lost)?;
-    let fits = rest.as_ref().is_some_and(|rest| reply.status == StatusCode::PARTIAL_CONTENT && continues(&reply.headers, from, rest));
+    let fits = rest.as_ref().is_some_and(|origin| reply.status == StatusCode::PARTIAL_CONTENT && continues(&reply.headers, from, origin));
     if !fits && (reply.status == StatusCode::RANGE_NOT_SATISFIABLE || reply.status == StatusCode::PARTIAL_CONTENT) && rest.is_some() {
-        *version = None;
-        part.restart().context(WRITE)?;
+        part.restart(None).context(WRITE)?;
         return Err(Problem { kind: Kind::Passing, text: "The file on the server changed during the download".into() }.into());
     }
     reply = reply.ok()?;
     if !fits {
-        part.restart().context(WRITE)?;
-        *version = mark(&reply.headers).zip(reply.length);
+        let origin = mark(&reply.headers).zip(reply.length).map(|(mark, total)| Origin { url: url.into(), mark, total });
+        part.restart(origin).context(WRITE)?;
     }
-    let total = if fits { rest.map(|(_, total)| total) } else { reply.length };
+    let total = if fits { rest.map(|origin| origin.total) } else { reply.length };
     loop {
+        if total.unwrap_or(0).max(part.size()) > limit {
+            part.discard();
+            return Err(anyhow!("The file is unexpectedly large"));
+        }
         // Whatever broke off here may work the next time, also a server that fell silent.
         let next = reply.next(cancel).map_err(|p| if p.kind == Kind::Canceled { p } else { Problem { kind: Kind::Passing, ..p } })?;
         let Some(data) = next else { return Ok(total) };
+        *arrived = true;
         part.write_all(&data).context(WRITE)?;
+        part.save_now_and_then();
         on_data(part.size(), total);
     }
 }
 
-const WRITE: &str = "Could not write the model file";
+const WRITE: &str = "Could not write the downloaded file";
 
 /// What tells this version of a file from another one.
-fn mark(headers: &HeaderMap) -> Option<HeaderValue> {
+fn mark(headers: &HeaderMap) -> Option<String> {
     let exact = headers.get(ETAG).filter(|tag| tag.as_bytes().starts_with(b"\""));
-    exact.or(headers.get(LAST_MODIFIED)).cloned()
+    exact.or(headers.get(LAST_MODIFIED)).and_then(|mark| mark.to_str().ok()).map(str::to_string)
 }
 
-/// Whether the answer is the rest of the same file, from exactly there on.
-fn continues(headers: &HeaderMap, from: u64, (known, total): &Version) -> bool {
+/// Whether the answer is the rest of the same file, from exactly there on. Hugging Face and
+/// GitHub send the rest whatever `If-Range` says, so the mark has to be there and the same.
+fn continues(headers: &HeaderMap, from: u64, origin: &Origin) -> bool {
     let range = headers.get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).unwrap_or_default();
-    range.starts_with(&format!("bytes {from}-")) && range.ends_with(&format!("/{total}")) && mark(headers).is_none_or(|mark| mark == *known)
+    range.starts_with(&format!("bytes {from}-")) && range.ends_with(&format!("/{}", origin.total)) && mark(headers).as_ref() == Some(&origin.mark)
 }
 
 /// Downloads real files, so run on request:
