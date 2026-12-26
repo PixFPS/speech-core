@@ -298,3 +298,21 @@ fn a_file_with_a_known_hash_is_only_kept_if_it_matches() {
     get("known.exe", &hash, FULL as u64).unwrap();
     assert!(std::fs::read(dir.join("whisper/known.exe")).unwrap() == file(0));
 }
+
+/// Whoever can change what is behind an address still can't give the app another model.
+#[test]
+fn a_model_that_is_not_the_fixed_version_is_not_installed() {
+    let dir = models_folder();
+    let hash: &'static str = Box::leak(super::sha256_of(&mut &file(0)[..]).unwrap().into_boxed_str());
+    let get = |sent: u8| {
+        let (base, _) = server(move |_, _| answer(&format!("200 OK\r\nETag: \"a\"\r\nContent-Length: {FULL}"), &file(sent)));
+        let mut spec = model("whisper/fixed.bin", format!("{base}/m.bin"));
+        spec.files = Box::leak(Box::new([crate::models::ModelFileSpec { sha256: Some(hash), ..spec.files[0].clone() }]));
+        (download_model(&spec, Arc::default(), |_| {}), crate::models::is_model_installed(&spec))
+    };
+    let (error, installed) = get(9);
+    assert!(error.unwrap_err().to_string().contains("SHA-256") && !installed);
+    assert!(left(&dir, "fixed.bin").is_empty());
+    let (done, installed) = get(0);
+    assert!(done.is_ok() && installed);
+}

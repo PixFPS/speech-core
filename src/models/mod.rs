@@ -62,7 +62,10 @@ impl AsrBackend {
 #[derive(Debug, Clone)]
 pub struct ModelFileSpec {
     pub relative_path: &'static str,
+    /// Always one fixed version, so nobody can put another file under the same address.
     pub url: &'static str,
+    /// What the file must be. Only the GPU pack has none here: it checks its own files.
+    pub sha256: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,10 +79,8 @@ pub struct ModelSpec {
     pub languages: &'static str,
     pub speed_hint: &'static str,
     pub files: &'static [ModelFileSpec],
-    /// For archive downloads: the folder to unpack into, the archive's SHA-256,
-    /// and the only file names to keep from it.
+    /// For archive downloads: the folder to unpack into, and the only file names to keep from it.
     pub archive_extract_dir: Option<&'static str>,
-    pub archive_sha256: Option<&'static str>,
     pub archive_files: &'static [&'static str],
 }
 
@@ -187,10 +188,10 @@ pub fn catalog() -> Vec<ModelSpec> {
             speed_hint: "Ultra Fast",
             files: &[ModelFileSpec {
                 relative_path: "whisper/ggml-tiny.bin",
-                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin",
+                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin",
+                sha256: Some("be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21"),
             }],
             archive_extract_dir: None,
-            archive_sha256: None,
             archive_files: &[],
         },
         ModelSpec {
@@ -204,10 +205,10 @@ pub fn catalog() -> Vec<ModelSpec> {
             speed_hint: "Very Fast",
             files: &[ModelFileSpec {
                 relative_path: "whisper/ggml-base.bin",
-                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
+                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin",
+                sha256: Some("60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"),
             }],
             archive_extract_dir: None,
-            archive_sha256: None,
             archive_files: &[],
         },
         ModelSpec {
@@ -221,10 +222,10 @@ pub fn catalog() -> Vec<ModelSpec> {
             speed_hint: "Fast",
             files: &[ModelFileSpec {
                 relative_path: "whisper/ggml-small.bin",
-                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
+                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.bin",
+                sha256: Some("1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"),
             }],
             archive_extract_dir: None,
-            archive_sha256: None,
             archive_files: &[],
         },
         ModelSpec {
@@ -238,10 +239,10 @@ pub fn catalog() -> Vec<ModelSpec> {
             speed_hint: "Balanced",
             files: &[ModelFileSpec {
                 relative_path: "whisper/ggml-medium.bin",
-                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin",
+                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-medium.bin",
+                sha256: Some("6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208"),
             }],
             archive_extract_dir: None,
-            archive_sha256: None,
             archive_files: &[],
         },
         ModelSpec {
@@ -255,10 +256,10 @@ pub fn catalog() -> Vec<ModelSpec> {
             speed_hint: "Fast · Best Overall",
             files: &[ModelFileSpec {
                 relative_path: "whisper/ggml-large-v3-turbo.bin",
-                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
+                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo.bin",
+                sha256: Some("1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"),
             }],
             archive_extract_dir: None,
-            archive_sha256: None,
             archive_files: &[],
         },
         ModelSpec {
@@ -272,10 +273,10 @@ pub fn catalog() -> Vec<ModelSpec> {
             speed_hint: "Very Fast · Compact",
             files: &[ModelFileSpec {
                 relative_path: "whisper/ggml-large-v3-turbo-q5_0.bin",
-                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin",
+                sha256: Some("394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"),
             }],
             archive_extract_dir: None,
-            archive_sha256: None,
             archive_files: &[],
         },
         ModelSpec {
@@ -289,10 +290,10 @@ pub fn catalog() -> Vec<ModelSpec> {
             speed_hint: "Maximum Accuracy",
             files: &[ModelFileSpec {
                 relative_path: "whisper/ggml-large-v3.bin",
-                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin",
+                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3.bin",
+                sha256: Some("64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2"),
             }],
             archive_extract_dir: None,
-            archive_sha256: None,
             archive_files: &[],
         },
         ModelSpec {
@@ -306,10 +307,10 @@ pub fn catalog() -> Vec<ModelSpec> {
             speed_hint: "Fast · English",
             files: &[ModelFileSpec {
                 relative_path: "whisper/ggml-distil-large-v3.bin",
-                url: "https://huggingface.co/distil-whisper/distil-large-v3-ggml/resolve/main/ggml-distil-large-v3.bin",
+                url: "https://huggingface.co/distil-whisper/distil-large-v3-ggml/resolve/0d78dd96ed9fc152325f63b53788fec3b43de031/ggml-distil-large-v3.bin",
+                sha256: Some("2883a11b90fb10ed592d826edeaee7d2929bf1ab985109fe9e1e7b4d2b69a298"),
             }],
             archive_extract_dir: None,
-            archive_sha256: None,
             archive_files: &[],
         },
 
@@ -326,27 +327,31 @@ pub fn catalog() -> Vec<ModelSpec> {
             files: &[
                 ModelFileSpec {
                     relative_path: "moonshine-tiny/preprocess.onnx",
-                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-tiny-en-int8/resolve/main/preprocess.onnx",
+                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-tiny-en-int8/resolve/bf2b762c076d8ea61e2af0b3851c9564fb77552e/preprocess.onnx",
+                    sha256: Some("f33addce61a143460fe753b5ee5b7db255e5140b5b779c065b94f6c83ff0bf4e"),
                 },
                 ModelFileSpec {
                     relative_path: "moonshine-tiny/encode.int8.onnx",
-                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-tiny-en-int8/resolve/main/encode.int8.onnx",
+                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-tiny-en-int8/resolve/bf2b762c076d8ea61e2af0b3851c9564fb77552e/encode.int8.onnx",
+                    sha256: Some("8774dfba578de027ec6595c2c654a0836434489bc963a0db124a7f181f571acb"),
                 },
                 ModelFileSpec {
                     relative_path: "moonshine-tiny/uncached_decode.int8.onnx",
-                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-tiny-en-int8/resolve/main/uncached_decode.int8.onnx",
+                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-tiny-en-int8/resolve/bf2b762c076d8ea61e2af0b3851c9564fb77552e/uncached_decode.int8.onnx",
+                    sha256: Some("216737000dd5881a17aa043f6bbd286add33e4c3b0ae257153e2ec15438bdc41"),
                 },
                 ModelFileSpec {
                     relative_path: "moonshine-tiny/cached_decode.int8.onnx",
-                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-tiny-en-int8/resolve/main/cached_decode.int8.onnx",
+                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-tiny-en-int8/resolve/bf2b762c076d8ea61e2af0b3851c9564fb77552e/cached_decode.int8.onnx",
+                    sha256: Some("2aff28bba6a03d8dcf5c9feac45462629bae37317442299f28115ad09da773f6"),
                 },
                 ModelFileSpec {
                     relative_path: "moonshine-tiny/tokens.txt",
-                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-tiny-en-int8/resolve/main/tokens.txt",
+                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-tiny-en-int8/resolve/bf2b762c076d8ea61e2af0b3851c9564fb77552e/tokens.txt",
+                    sha256: Some("1165c2aeb9f72f457a83be2d459a09054f27490acd9b41bd43794dfd25e296ea"),
                 },
             ],
             archive_extract_dir: None,
-            archive_sha256: None,
             archive_files: &[],
         },
         ModelSpec {
@@ -361,27 +366,31 @@ pub fn catalog() -> Vec<ModelSpec> {
             files: &[
                 ModelFileSpec {
                     relative_path: "moonshine-base/preprocess.onnx",
-                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-base-en-int8/resolve/main/preprocess.onnx",
+                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-base-en-int8/resolve/052b0798ad1bf046a140fdd4efcd9426530fa3f5/preprocess.onnx",
+                    sha256: Some("ffa630d395c5ccf76f5d4954be5b882df76aaf6491519ec01fd82ea7a3819fb2"),
                 },
                 ModelFileSpec {
                     relative_path: "moonshine-base/encode.int8.onnx",
-                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-base-en-int8/resolve/main/encode.int8.onnx",
+                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-base-en-int8/resolve/052b0798ad1bf046a140fdd4efcd9426530fa3f5/encode.int8.onnx",
+                    sha256: Some("7e38770f776f2e5583a53b052936005df2ba5c833d7e09c2a5fd796b94bf73e2"),
                 },
                 ModelFileSpec {
                     relative_path: "moonshine-base/uncached_decode.int8.onnx",
-                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-base-en-int8/resolve/main/uncached_decode.int8.onnx",
+                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-base-en-int8/resolve/052b0798ad1bf046a140fdd4efcd9426530fa3f5/uncached_decode.int8.onnx",
+                    sha256: Some("c01f4b35093bcac20d352d23a75a539e772964579f9d024a90e5e6f09cae9987"),
                 },
                 ModelFileSpec {
                     relative_path: "moonshine-base/cached_decode.int8.onnx",
-                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-base-en-int8/resolve/main/cached_decode.int8.onnx",
+                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-base-en-int8/resolve/052b0798ad1bf046a140fdd4efcd9426530fa3f5/cached_decode.int8.onnx",
+                    sha256: Some("2db74e51cedf64a8b1be3c8192e0bb5e4923af0e90bd9e87f8e8771873f8ea03"),
                 },
                 ModelFileSpec {
                     relative_path: "moonshine-base/tokens.txt",
-                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-base-en-int8/resolve/main/tokens.txt",
+                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-base-en-int8/resolve/052b0798ad1bf046a140fdd4efcd9426530fa3f5/tokens.txt",
+                    sha256: Some("1165c2aeb9f72f457a83be2d459a09054f27490acd9b41bd43794dfd25e296ea"),
                 },
             ],
             archive_extract_dir: None,
-            archive_sha256: None,
             archive_files: &[],
         },
         ModelSpec {
@@ -396,19 +405,21 @@ pub fn catalog() -> Vec<ModelSpec> {
             files: &[
                 ModelFileSpec {
                     relative_path: "parakeet-tdt-0.6b-v2/encoder-model.fp16.onnx",
-                    url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/encoder-model.fp16.onnx",
+                    url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/13288b36e8b7a7e90d46f10cae60d9c5ec7b1d45/encoder-model.fp16.onnx",
+                    sha256: Some("3068105720c871cf31cf00230311fb545e0382c40f9c626d5308213ca75dd4a0"),
                 },
                 ModelFileSpec {
                     relative_path: "parakeet-tdt-0.6b-v2/decoder_joint-model.int8.onnx",
-                    url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/decoder_joint-model.int8.onnx",
+                    url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/13288b36e8b7a7e90d46f10cae60d9c5ec7b1d45/decoder_joint-model.int8.onnx",
+                    sha256: Some("097d6c656ab40d266b8030c369a4d836934cb7f3aaea7b8827a37784a1b6ee19"),
                 },
                 ModelFileSpec {
                     relative_path: "parakeet-tdt-0.6b-v2/vocab.txt",
-                    url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/vocab.txt",
+                    url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/13288b36e8b7a7e90d46f10cae60d9c5ec7b1d45/vocab.txt",
+                    sha256: Some("ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d"),
                 },
             ],
             archive_extract_dir: None,
-            archive_sha256: None,
             archive_files: &[],
         },
 
@@ -425,27 +436,31 @@ pub fn catalog() -> Vec<ModelSpec> {
             files: &[
                 ModelFileSpec {
                     relative_path: "nemotron-3-diarization/model.onnx",
-                    url: "https://huggingface.co/joosthel/Nemotron-3-Diarization-ONNX/resolve/main/model.onnx",
+                    url: "https://huggingface.co/joosthel/Nemotron-3-Diarization-ONNX/resolve/4a911fc3ca821b76a99fffd5ce5135bd1efca540/model.onnx",
+                    sha256: Some("f4338e05a0d1913f387321d2b56bd1cb4985990e3288ce7149e755ea789929bf"),
                 },
                 ModelFileSpec {
                     relative_path: "nemotron-3-diarization/preprocessor_core.onnx",
-                    url: "https://huggingface.co/joosthel/Nemotron-3-Diarization-ONNX/resolve/main/preprocessor_core.onnx",
+                    url: "https://huggingface.co/joosthel/Nemotron-3-Diarization-ONNX/resolve/4a911fc3ca821b76a99fffd5ce5135bd1efca540/preprocessor_core.onnx",
+                    sha256: Some("28e815a770a8cbe47c351cd36908dd129a0b36ab31461aa8f370a369419703e1"),
                 },
                 ModelFileSpec {
                     relative_path: "nemotron-3-diarization/constants.npz",
-                    url: "https://huggingface.co/joosthel/Nemotron-3-Diarization-ONNX/resolve/main/constants.npz",
+                    url: "https://huggingface.co/joosthel/Nemotron-3-Diarization-ONNX/resolve/4a911fc3ca821b76a99fffd5ce5135bd1efca540/constants.npz",
+                    sha256: Some("fd49737a61e90e1990f4e90a3c0088f2f3ef649860ecdaa4abc76ad2428876df"),
                 },
                 ModelFileSpec {
                     relative_path: "diarize/pyannote-seg-3.0.onnx",
-                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx",
+                    url: "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/9403a6902bb58e3d5ae8c7e77c3422de279db2e0/model.onnx",
+                    sha256: Some("220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079"),
                 },
                 ModelFileSpec {
                     relative_path: "diarize/wespeaker-resnet34.onnx",
                     url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx",
+                    sha256: Some("ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b"),
                 },
             ],
             archive_extract_dir: None,
-            archive_sha256: None,
             archive_files: &[],
         },
 
@@ -460,10 +475,10 @@ pub fn catalog() -> Vec<ModelSpec> {
             speed_hint: "Runs on this PC",
             files: &[ModelFileSpec {
                 relative_path: "diarize/sepformer.onnx",
-                url: "https://huggingface.co/codebucketsolutions/sepformer-whamr16k-onnx/resolve/main/sepformer.onnx",
+                url: "https://huggingface.co/codebucketsolutions/sepformer-whamr16k-onnx/resolve/9e2bd8ea10824394f796a1a5229a0478dce3d119/sepformer.onnx",
+                sha256: Some("759a0326c99b6fc695bebb7ac9c8037c3d15d44ecf277c07d8d6edfb44db0084"),
             }],
             archive_extract_dir: None,
-            archive_sha256: None,
             archive_files: &[],
         },
 
@@ -480,9 +495,9 @@ pub fn catalog() -> Vec<ModelSpec> {
             files: &[ModelFileSpec {
                 relative_path: "tools/ffmpeg-9.1-essentials_build.zip",
                 url: "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
+                sha256: Some("b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"),
             }],
             archive_extract_dir: Some("tools/ffmpeg"),
-            archive_sha256: Some("b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"),
             archive_files: &["ffmpeg.exe", "ffprobe.exe", "LICENSE"],
         },
 
@@ -499,9 +514,9 @@ pub fn catalog() -> Vec<ModelSpec> {
             files: &[ModelFileSpec {
                 relative_path: "gpu/nvidia/onnxruntime_providers_cuda.dll",
                 url: "https://github.com/PixFPS/Verbatim/releases",
+                sha256: None,
             }],
             archive_extract_dir: None,
-            archive_sha256: None,
             archive_files: &[],
         },
 
@@ -517,10 +532,10 @@ pub fn catalog() -> Vec<ModelSpec> {
             speed_hint: "Tiny · Instant",
             files: &[ModelFileSpec {
                 relative_path: "vad/silero_vad.onnx",
-                url: "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx",
+                url: "https://github.com/snakers4/silero-vad/raw/57053ec6ef95ab4704d380e3ff5b98c2f093586c/src/silero_vad/data/silero_vad.onnx",
+                sha256: Some("f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"),
             }],
             archive_extract_dir: None,
-            archive_sha256: None,
             archive_files: &[],
         },
     ]

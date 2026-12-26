@@ -23,23 +23,34 @@ pub struct DownloadProgress {
     pub speed_mb_s: f64,
 }
 
-/// SHA-256 pins for single-file downloads, by catalog path.
-const PINNED: &[(&str, &str)] = &[
-    ("diarize/pyannote-seg-3.0.onnx", "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079"),
-    ("diarize/wespeaker-resnet34.onnx", "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b"),
-    ("diarize/sepformer.onnx", "759a0326c99b6fc695bebb7ac9c8037c3d15d44ecf277c07d8d6edfb44db0084"),
-];
-
+/// The Parakeet files changed three times in one month under the same address.
 #[test]
-fn pins_name_catalog_files() {
-    let files: Vec<&str> = crate::models::catalog()
-        .iter()
-        .flat_map(|m| m.files.iter().map(|f| f.relative_path))
-        .collect();
-    for (path, hash) in PINNED {
-        assert!(files.contains(path), "{path} is not in the catalog");
-        assert_eq!(hash.len(), 64);
+fn every_download_is_one_fixed_version() {
+    let hex = |text: &str, length| text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    for model in crate::models::catalog().iter().filter(|m| m.id != crate::models::NVIDIA_PACK_ID) {
+        for file in model.files {
+            assert!(file.sha256.is_some_and(|hash| hex(hash, 64)), "{} has no SHA-256", file.relative_path);
+            // A release has a name of its own. Anything else must name a commit, not a branch.
+            let commit = ["/resolve/", "/raw/"].iter().find_map(|part| file.url.split_once(part)).and_then(|(_, rest)| rest.split('/').next());
+            assert!(file.url.contains("/releases/download/") || commit.is_some_and(|commit| hex(commit, 40)), "{} can change", file.url);
+        }
     }
+}
+
+/// Asks the servers, so run on request:
+/// `cargo test -p speech-core every_fixed_version_is_still_there -- --ignored`
+#[test]
+#[ignore]
+fn every_fixed_version_is_still_there() {
+    let client = crate::http::client_builder().timeout(Duration::from_secs(60)).build().unwrap();
+    let gone: Vec<_> = crate::models::catalog().iter().filter(|m| m.id != crate::models::NVIDIA_PACK_ID).flat_map(|m| m.files)
+        .filter_map(|file| match client.head(file.url).send() {
+            Ok(reply) if reply.status().is_success() => None,
+            Ok(reply) => Some(format!("{}: {}", file.url, reply.status())),
+            Err(e) => Some(format!("{}: {e}", file.url)),
+        })
+        .collect();
+    assert!(gone.is_empty(), "{gone:#?}");
 }
 
 // The transcription model marks setup as complete, so install it last.
@@ -155,8 +166,7 @@ where
                 speed_mb_s: (bytes_done.saturating_sub(before) as f64 / (1024.0 * 1024.0)) / started.elapsed().as_secs_f64().max(0.001),
             }
         };
-        let pin = PINNED.iter().find(|(path, _)| *path == file_spec.relative_path).map(|(_, hash)| *hash);
-        let mut part = fetch_checked(client, file_spec.url, &target, pin.or(spec.archive_sha256), u64::MAX, cancel, |done, total| {
+        let mut part = fetch_checked(client, file_spec.url, &target, file_spec.sha256, u64::MAX, cancel, |done, total| {
             let now = progress(done, total);
             if last_emit.elapsed().as_millis() >= 120 {
                 on_progress(now);
@@ -371,6 +381,7 @@ fn failed_downloads_leave_no_partial_files() -> Result<()> {
     static MISSING: [crate::models::ModelFileSpec; 1] = [crate::models::ModelFileSpec {
         relative_path: "whisper/missing.bin",
         url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/does-not-exist.bin",
+        sha256: None,
     }];
     let mut missing = whisper.clone();
     missing.files = &MISSING;

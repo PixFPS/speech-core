@@ -833,7 +833,7 @@ fn same_sound(a: &[f32], b: &[f32]) -> bool {
 
 #[test]
 fn parts_are_only_joined_where_they_fit() {
-    let sound: Vec<f32> = (0..35 * 16_000).map(|i| (i as f32 * 0.05).sin() * 0.3 + ((i * 7919) % 2000) as f32 / 20_000.0).collect();
+    let sound: Vec<f32> = (0..35 * 16_000_i64).map(|i| (i as f32 * 0.05).sin() * 0.3 + ((i * 7919) % 2000) as f32 / 20_000.0).collect();
     let part = |from: usize, to: usize| DecodedAudio { samples: sound[from..to].to_vec(), warning: None, real_secs: (to - from) as f64 / 16e3, complained: false };
     let s = 16_000;
     let good = || vec![part(0, 10 * s), part(9 * s, 20 * s), part(19 * s, 35 * s)];

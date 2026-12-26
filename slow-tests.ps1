@@ -18,7 +18,7 @@ $ErrorActionPreference = 'Stop'
 if (!$List) {
     $List = {
         @{ Group = 'Alone'; Tests = '*::ffmpeg_beside_a_double_clicked_file_is_not_run', '*::a_dll_beside_a_double_clicked_file_is_not_loaded', '*::environment_proxies_are_used' }
-        @{ Group = 'Internet'; Tests = '*::real_https_*', '*::gpu_pack_archives_match_pins', '*::failed_downloads_*'; Needs = 'internet' }
+        @{ Group = 'Internet'; Tests = '*::real_https_*', '*::gpu_pack_archives_match_pins', '*::failed_downloads_*', '*::every_fixed_version_*'; Needs = 'internet' }
         @{ Group = 'FFmpeg'; Tests = '*::a_real_recording_is_the_same_in_parts', '*::found3_tests::table'; Needs = 'ffmpeg', 'voices' }
         @{ Group = 'Parakeet'; Tests = '*::parts_hear_what_one_run_hears'; Needs = 'vad', 'voices', 'ffmpeg' }
         @{ Group = 'FFmpeg'; Tests = 'audio::*'; Needs = 'ffmpeg'; AtOnce = 5 }

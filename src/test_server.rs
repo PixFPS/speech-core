@@ -19,7 +19,7 @@ pub fn models_folder() -> PathBuf {
 
 pub fn model(relative_path: &'static str, url: String) -> ModelSpec {
     let mut spec = find_spec("whisper-base").unwrap();
-    spec.files = Box::leak(Box::new([ModelFileSpec { relative_path, url: Box::leak(url.into_boxed_str()) }]));
+    spec.files = Box::leak(Box::new([ModelFileSpec { relative_path, url: Box::leak(url.into_boxed_str()), sha256: None }]));
     spec
 }
 
