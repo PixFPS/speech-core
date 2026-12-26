@@ -1,4 +1,5 @@
 use crate::audio::TARGET_SAMPLE_RATE;
+use crate::compute::Session;
 use crate::models::{create_ort_session, resolve_silero_vad};
 use ndarray::Array2;
 use ort::value::TensorRef;
@@ -27,12 +28,60 @@ pub fn detect_speech_chunks(
     min_silence_ms: u64,
     speech_pad_ms: u64,
 ) -> Vec<SpeechChunk> {
+    find_speech(audio, max_chunk_secs, min_silence_ms, speech_pad_ms, &Spare::default()).0
+}
+
+/// Models that are open and not in use. Opening one for each thread takes longer than it seems.
+#[derive(Default)]
+pub(crate) struct Spare(std::sync::Mutex<Vec<Session>>);
+
+impl Spare {
+    pub(crate) fn take(&self, open: impl FnOnce() -> anyhow::Result<Session>) -> anyhow::Result<Session> {
+        let spare = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        spare.map_or_else(open, Ok)
+    }
+
+    pub(crate) fn put(&self, session: Session) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(session);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// How many threads listen for speech in a long recording.
+fn threads() -> usize {
+    crate::compute::max_threads().saturating_sub(2).max(1)
+}
+
+/// Opens the model for all of them ahead of time.
+pub(crate) fn get_ready(spare: &Spare) {
+    let Some(model) = resolve_silero_vad() else { return };
+    for _ in 0..threads() {
+        match create_ort_session(&model, 1, false) {
+            Ok(session) => spare.put(session),
+            Err(_) => return, // Whoever needs it says why.
+        }
+    }
+}
+
+/// The same, and how likely each window of `WINDOW` samples holds speech, if Silero is there.
+pub(crate) fn find_speech(audio: &[f32], max_chunk_secs: f64, min_silence_ms: u64, speech_pad_ms: u64, spare: &Spare) -> (Vec<SpeechChunk>, Vec<f32>) {
+    let mut heard = Vec::new();
+    let chunks = find_chunks(audio, max_chunk_secs, min_silence_ms, speech_pad_ms, spare, &mut heard);
+    (chunks, heard)
+}
+
+fn find_chunks(audio: &[f32], max_chunk_secs: f64, min_silence_ms: u64, speech_pad_ms: u64, spare: &Spare, heard: &mut Vec<f32>) -> Vec<SpeechChunk> {
     if audio.is_empty() {
         return Vec::new();
     }
 
-    let silero = resolve_silero_vad()
-        .and_then(|model_path| run_silero_vad(audio, &model_path, min_silence_ms, speech_pad_ms).ok());
+    let silero = resolve_silero_vad().and_then(|model_path| speech_probabilities(audio, &model_path, LEAD_IN, spare).ok()).map(|probs| {
+        *heard = probs;
+        speech_spans(heard, audio.len(), min_silence_ms, speech_pad_ms)
+    });
     let trusted = silero.is_some();
     let raw_spans =
         silero.unwrap_or_else(|| run_energy_vad(audio, min_silence_ms, speech_pad_ms));
@@ -54,30 +103,22 @@ pub fn detect_speech_chunks(
 }
 
 /// Samples Silero looks at in one step: 32 ms.
-const WINDOW: usize = 512;
+pub(crate) const WINDOW: usize = 512;
+/// From this probability on, a window holds speech.
+pub(crate) const SPEAKS: f32 = 0.45;
 /// How many steps before its part a row starts to listen, about 2 s. The model remembers what it
 /// heard, and after that its results are those of one long run.
 const LEAD_IN: usize = 64;
 
-fn run_silero_vad(
-    audio: &[f32],
-    model_path: &std::path::Path,
-    min_silence_ms: u64,
-    speech_pad_ms: u64,
-) -> anyhow::Result<Vec<SpeechChunk>> {
-    let probs = speech_probabilities(audio, model_path, LEAD_IN)?;
-    Ok(speech_spans(&probs, audio.len(), min_silence_ms, speech_pad_ms))
-}
-
 /// How likely each window holds speech. Long recordings are cut into parts, and the model hears
 /// several of them side by side in each run, on several threads: one step of a single part
 /// takes nearly as long as one of sixteen.
-fn speech_probabilities(audio: &[f32], model_path: &std::path::Path, lead_in: usize) -> anyhow::Result<Vec<f32>> {
+fn speech_probabilities(audio: &[f32], model_path: &std::path::Path, lead_in: usize, spare: &Spare) -> anyhow::Result<Vec<f32>> {
     const ROWS: usize = 16;
     /// A minute. Shorter parts would mostly be lead-in.
     const SHORTEST: usize = 60 * TARGET_SAMPLE_RATE as usize / WINDOW;
     let windows = audio.len().div_ceil(WINDOW);
-    let workers = (crate::compute::max_threads() * 2 / 3).max(1);
+    let workers = threads();
     let parts = (windows / SHORTEST).clamp(1, workers * ROWS);
     let part = windows.div_ceil(parts).max(1);
     let starts: Vec<usize> = (0..windows).step_by(part).collect();
@@ -87,7 +128,13 @@ fn speech_probabilities(audio: &[f32], model_path: &std::path::Path, lead_in: us
         let workers: Vec<_> = starts
             .chunks(rows)
             .zip(probs.chunks_mut(part * rows))
-            .map(|(starts, probs)| s.spawn(move || listen(audio, model_path, starts, part, lead_in, probs)))
+            .map(|(starts, probs)| s.spawn(move || -> anyhow::Result<()> {
+                // A tiny recurrent model: on a graphics card, starting each step takes longer than the step.
+                let mut session = spare.take(|| create_ort_session(model_path, 1, false))?;
+                listen(audio, &mut session, starts, part, lead_in, probs)?;
+                spare.put(session);
+                Ok(())
+            }))
             .collect();
         workers.into_iter().try_for_each(|w| w.join().unwrap())
     })?;
@@ -96,10 +143,8 @@ fn speech_probabilities(audio: &[f32], model_path: &std::path::Path, lead_in: us
 
 /// Runs the model over the parts of `part` windows beginning at `starts`, side by side. `probs`
 /// has room for all of them, one after another.
-fn listen(audio: &[f32], model_path: &std::path::Path, starts: &[usize], part: usize, lead_in: usize, probs: &mut [f32]) -> anyhow::Result<()> {
+fn listen(audio: &[f32], session: &mut Session, starts: &[usize], part: usize, lead_in: usize, probs: &mut [f32]) -> anyhow::Result<()> {
     const CONTEXT: usize = 64;
-    // A tiny recurrent model: on a graphics card, starting each step takes longer than the step.
-    let mut session = create_ort_session(model_path, 1, false)?;
     let rows = starts.len();
     let mut state = ndarray::Array3::<f32>::zeros((2, rows, 128));
     let mut input = Array2::<f32>::zeros((rows, CONTEXT + WINDOW));
@@ -144,7 +189,6 @@ fn listen(audio: &[f32], model_path: &std::path::Path, starts: &[usize], part: u
 
 /// Where someone speaks, with some room on both sides.
 fn speech_spans(probs: &[f32], samples: usize, min_silence_ms: u64, speech_pad_ms: u64) -> Vec<SpeechChunk> {
-    let threshold = 0.45f32;
     let min_silence_windows = ((min_silence_ms as f64 / 32.0).round() as usize).max(1);
     let pad_samples = ((speech_pad_ms as f64 / 1000.0) * TARGET_SAMPLE_RATE as f64) as usize;
 
@@ -153,7 +197,7 @@ fn speech_spans(probs: &[f32], samples: usize, min_silence_ms: u64, speech_pad_m
     let mut silence_count = 0usize;
     for (i, &prob) in probs.iter().enumerate() {
         let pos = i * WINDOW;
-        if prob >= threshold {
+        if prob >= SPEAKS {
             speech_start.get_or_insert(pos.saturating_sub(pad_samples));
             silence_count = 0;
         } else if let Some(start_sample) = speech_start {
@@ -394,9 +438,9 @@ fn parts_hear_what_one_run_hears() {
     let mut whole = vec![0.0; audio.len().div_ceil(WINDOW)];
     let started = std::time::Instant::now();
     let windows = whole.len();
-    listen(&audio, &model, &[0], windows, 0, &mut whole).unwrap();
+    listen(&audio, &mut create_ort_session(&model, 1, false).unwrap(), &[0], windows, 0, &mut whole).unwrap();
     let one = started.elapsed().as_secs_f64();
-    let parts = speech_probabilities(&audio, &model, LEAD_IN).unwrap();
+    let parts = speech_probabilities(&audio, &model, LEAD_IN, &Spare::default()).unwrap();
     let off = whole.iter().zip(&parts).filter(|(a, b)| (*a - *b).abs() > 0.05).count();
     let most = whole.iter().zip(&parts).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
     let spans = |p: &[f32]| speech_spans(p, audio.len(), 450, 250).iter().map(|s| (s.start_sample, s.end_sample)).collect::<Vec<_>>();

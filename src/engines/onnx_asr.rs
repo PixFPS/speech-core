@@ -1,4 +1,4 @@
-use crate::audio::vad::{detect_speech_chunks, quietest, SpeechChunk};
+use crate::audio::vad::{detect_speech_chunks, find_speech, quietest, Spare, SpeechChunk, SPEAKS, WINDOW};
 use crate::audio::TARGET_SAMPLE_RATE;
 use crate::engines::whisper::estimate_word_timings;
 use crate::engines::{AsrSegment, TranscriptionConfig, TranscriptionOutput};
@@ -238,7 +238,7 @@ fn encode(encoder: &mut Session, mut feats: Array2<f32>) -> Result<Vec<ort::valu
 
 /// Gets the graphics card ready on a thread of its own. Nothing comes if the card can't do it,
 /// and nobody has to wait: opening a model can't be stopped halfway.
-fn ready_encoder(path: &Path, threads: usize, sample: Vec<f32>) -> std::sync::Mutex<std::sync::mpsc::Receiver<Session>> {
+fn ready_encoder(path: &Path, threads: usize, sample: Vec<f32>) -> std::sync::Mutex<std::sync::mpsc::Receiver<parakeet_on_card::Encoder>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let path = path.to_path_buf();
     std::thread::spawn(move || {
@@ -248,7 +248,7 @@ fn ready_encoder(path: &Path, threads: usize, sample: Vec<f32>) -> std::sync::Mu
             Ok(encoder)
         });
         match ready {
-            Ok(encoder) if encoder.uses_gpu() => { let _ = tx.send(encoder); }
+            Ok(encoder) if encoder.uses_gpu() => { let _ = tx.send(parakeet_on_card::Encoder::with_one_size(encoder, PADDED_FRAMES)); }
             Ok(_) => {}
             Err(e) => tracing::warn!("The graphics card did not get ready: {e:#}"),
         }
@@ -365,28 +365,47 @@ const STEP: usize = TARGET_SAMPLE_RATE as usize * 8 / 100;
 /// What was heard: tokens, each with the step it was heard at.
 type Tokens = Vec<(usize, i32)>;
 
-/// Where the model heard nothing for longer than most pauses in a chunk last. After another person
-/// takes over, its encoder sometimes finds no speech at all until the chunk ends, although it
-/// understands the same words on their own. These parts are to be listened to again, each of them
-/// so short that hardly any holds two people.
-fn unheard(audio: &[f32], chunk: &SpeechChunk, emitted: &[(usize, i32)]) -> Vec<SpeechChunk> {
-    const PAUSE: usize = 30; // 2.4 s
-    const LONGEST: usize = 5 * TARGET_SAMPLE_RATE as usize;
+/// Something to listen to: a chunk, or a part of one in which the model heard nothing.
+#[derive(Debug, Clone, Copy)]
+struct Piece {
+    /// Which chunk.
+    chunk: usize,
+    sound: SpeechChunk,
+    /// How often this part of the chunk was listened to before.
+    before: usize,
+}
+
+/// Where the model heard nothing although someone speaks there: `probs` is what speech detection
+/// found in the recording. After another person takes over, the encoder sometimes finds no speech
+/// at all until the chunk ends, although it understands the same words on their own. These parts
+/// are to be listened to again, each so short that hardly any holds more than two people. What stays
+/// silent even then is cut in two, up to twice.
+fn unheard(audio: &[f32], probs: &[f32], piece: &Piece, emitted: &[(usize, i32)]) -> Vec<Piece> {
+    const SECOND: usize = TARGET_SAMPLE_RATE as usize;
+    let sound = &piece.sound;
+    let end = sound.end_sample.min(audio.len());
+    let length = end.saturating_sub(sound.start_sample);
+    // Shorter ones are mostly an "um" or a word said twice, which the model leaves out on purpose.
+    let (least, longest) = match piece.before {
+        0 => (SECOND / WINDOW, LONGEST_PART),
+        1 | 2 => (SECOND * 3 / 2 / WINDOW, (length * 6 / 10).min(4 * SECOND)),
+        _ => return Vec::new(),
+    };
+    let speaks = |from: usize, to: usize| (from.div_ceil(WINDOW)..to / WINDOW).filter(|&i| probs.get(i).is_none_or(|&p| p >= SPEAKS)).count() >= least;
     let mut parts = Vec::new();
     let mut from = 0;
-    let end = chunk.end_sample.min(audio.len());
-    let steps = end.saturating_sub(chunk.start_sample) / STEP;
+    let steps = length / STEP;
     for next in emitted.iter().map(|&(step, _)| step).chain([steps]) {
-        if next > from + PAUSE {
-            let mut start_sample = chunk.start_sample + from * STEP;
-            let end = if next == steps { end } else { chunk.start_sample + next * STEP };
+        let mut start_sample = sound.start_sample + from * STEP;
+        let end = if next == steps { end } else { sound.start_sample + next * STEP };
+        if speaks(start_sample, end) {
             while start_sample < end {
                 let mut end_sample = end;
-                if end - start_sample > LONGEST {
-                    let cut = quietest(audio, start_sample + LONGEST / 2, start_sample + LONGEST);
+                if end - start_sample > longest {
+                    let cut = quietest(audio, start_sample + longest / 2, start_sample + longest);
                     end_sample = start_sample + (cut - start_sample) / STEP * STEP;
                 }
-                parts.push(SpeechChunk { start_sample, end_sample });
+                parts.push(Piece { chunk: piece.chunk, sound: SpeechChunk { start_sample, end_sample }, before: piece.before + 1 });
                 start_sample = end_sample;
             }
         }
@@ -395,6 +414,9 @@ fn unheard(audio: &[f32], chunk: &SpeechChunk, emitted: &[(usize, i32)]) -> Vec<
     }
     parts
 }
+
+/// The longest part that is listened to again.
+const LONGEST_PART: usize = 7 * TARGET_SAMPLE_RATE as usize;
 
 /// Puts what was heard in a part of a chunk between the other words. The encoder can add one step
 /// at the end, which would be the first one of the next part and mix up the words there.
@@ -450,7 +472,14 @@ where
     }
     let started = std::time::Instant::now();
     on_progress(0.03, &format!("Detecting speech chunks for {model_name}..."));
-    let chunks = detect_speech_chunks(audio_16k, 30.0, 450, 250);
+    let (enc_path, use_fp16) = parakeet_encoder(model_dir, cfg.use_gpu);
+    // The card can get ready while speech is looked for. In so long a recording there is nearly always
+    // enough of it.
+    let prepared = parakeet_on_card::get(&enc_path, cfg, false);
+    let is_long = audio_16k.len() > 600 * TARGET_SAMPLE_RATE as usize;
+    let ahead = if prepared.is_none() && is_long { parakeet_on_card::get(&enc_path, cfg, true) } else { None };
+    let small = parakeet_on_card::small_models(&enc_path);
+    let (chunks, probs) = find_speech(audio_16k, 30.0, 450, 250, &small.vad);
     if chunks.is_empty() {
         on_progress(0.98, "Done");
         return Ok(TranscriptionOutput {
@@ -464,12 +493,12 @@ where
     let vocab = load_vocab_txt(&model_dir.join("vocab.txt"))?;
     let vocab_size = vocab.len();
 
-    let (enc_path, use_fp16) = parakeet_encoder(model_dir, cfg.use_gpu);
     let heard = started.elapsed();
     // With less than about 3 minutes of speech, the processor alone is done sooner than a card that
     // nobody got ready. The live preview comes here every few seconds.
     let long = chunks.len() > 6;
-    let card = parakeet_on_card::get(&enc_path, cfg, long);
+    let card = if long { prepared.or(ahead).or_else(|| parakeet_on_card::get(&enc_path, cfg, true)) } else { drop(ahead); prepared };
+    let feats = card.as_ref().filter(|_| long).map(|card| card.meanwhile(audio_16k, &chunks)).unwrap_or_default();
     let patience = std::time::Duration::from_secs(if long { 15 } else { 5 });
     let (encoder, is_late) = match &card {
         Some(card) => card.wait(patience, &cancel)?,
@@ -479,7 +508,7 @@ where
         if std::env::var_os("SPEECH_TIMING").is_some() {
             eprintln!("[TIMING] parakeet: speech found after {:.2}s, encoder ready after {:.2}s", heard.as_secs_f64(), started.elapsed().as_secs_f64());
         }
-        let segments = parakeet_on_card::transcribe(audio_16k, &chunks, &encoder, model_dir, &vocab, &cancel, on_progress)?;
+        let segments = parakeet_on_card::transcribe(audio_16k, &probs, &chunks, &encoder, &small.decoders, &feats, model_dir, &vocab, &cancel, on_progress)?;
         on_progress(0.98, "Done");
         return Ok(TranscriptionOutput { segments, detected_language: Some("en".to_string()), model_label: model_name.to_string(), corrections: Vec::new() });
     }
@@ -499,7 +528,8 @@ where
     };
     let enc_threads = (cfg.cpu_threads / n_workers).max(1);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let done_count = std::sync::atomic::AtomicUsize::new(0);
+    // Chunks the processor is done with, and those the card is.
+    let (done_count, done_on_card) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
     let total_chunks = chunks.len();
     on_progress(
         0.10,
@@ -511,8 +541,8 @@ where
         ready_encoder(&enc_path, cfg.cpu_threads, audio_16k[longest.start_sample..longest.end_sample.min(audio_16k.len())].to_vec())
     });
     let card_works = AtomicBool::new(false);
-    let takes_over = std::sync::Mutex::new(None);
-    let work = |mut encoder: Session, on_card: bool| -> Result<Vec<(usize, AsrSegment)>> {
+    let work = || -> Result<Vec<(usize, AsrSegment)>> {
+        let mut encoder = Session::without_zero_sizes(&enc_path, enc_threads, false)?;
         let mut decoder_joint =
             create_ort_session(&model_dir.join("decoder_joint-model.int8.onnx"), 1, false)?;
         let mut local_segments = Vec::new();
@@ -536,7 +566,7 @@ where
             if cancel.load(Ordering::Relaxed) {
                 return Err(anyhow!("Transcription canceled"));
             }
-            if !on_card && card_works.load(Ordering::Relaxed) {
+            if card_works.load(Ordering::Relaxed) {
                 break;
             }
             let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -544,10 +574,13 @@ where
                 break;
             }
             let chunk = &chunks[idx];
+            let whole = Piece { chunk: idx, sound: *chunk, before: 0 };
             let mut emitted = listen(chunk)?;
-            for part in unheard(audio_16k, chunk, &emitted) {
-                let found = listen(&part)?;
-                insert(&mut emitted, chunk, &part, found);
+            let mut again = unheard(audio_16k, &probs, &whole, &emitted);
+            while let Some(part) = again.pop() {
+                let found = listen(&part.sound)?;
+                again.extend(unheard(audio_16k, &probs, &part, &found));
+                insert(&mut emitted, chunk, &part.sound, found);
             }
             if let Some(segment) = to_segment(emitted, &vocab, chunk) {
                 local_segments.push((idx, segment));
@@ -557,43 +590,61 @@ where
         }
         Ok(local_segments)
     };
+    let (working, all_ended) = std::sync::mpsc::channel::<()>();
     let worker_results: Vec<Result<Vec<(usize, AsrSegment)>>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(n_workers + 1);
         for _ in 0..n_workers {
-            handles.push(s.spawn(|| work(Session::without_zero_sizes(&enc_path, enc_threads, false)?, false)));
-        }
-        if let Some(ready) = &ready {
-            handles.push(s.spawn(|| {
-                // Not longer than the processor needs for everything.
-                while next_idx.load(Ordering::Relaxed) < total_chunks && !cancel.load(Ordering::Relaxed) {
-                    match ready.lock().unwrap().recv_timeout(std::time::Duration::from_millis(20)) {
-                        Ok(encoder) => {
-                            card_works.store(true, Ordering::Relaxed);
-                            tracing::info!("The graphics card takes over at chunk {} of {total_chunks}", next_idx.load(Ordering::Relaxed));
-                            return work(encoder, true);
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-                Ok(Vec::new())
+            let (working, work) = (working.clone(), &work);
+            handles.push(s.spawn(move || {
+                let _working = working;
+                work()
             }));
         }
-        if let Some(late) = late {
-            handles.push(s.spawn(|| {
-                while next_idx.load(Ordering::Relaxed) < total_chunks {
-                    match late.wait(std::time::Duration::ZERO, &cancel)? {
-                        (Some(encoder), _) => {
-                            *takes_over.lock().unwrap() = Some(encoder);
-                            card_works.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                        (None, true) => std::thread::sleep(std::time::Duration::from_millis(20)),
-                        (None, false) => break,
+        // The card, and whether it may still come.
+        let arrives = || -> Result<(Option<Arc<parakeet_on_card::Encoder>>, bool)> {
+            use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+            let soon = std::time::Duration::from_millis(20);
+            match (&ready, late) {
+                (Some(ready), _) => Ok(match ready.lock().unwrap().recv_timeout(soon) {
+                    Ok(encoder) => (Some(Arc::new(encoder)), false),
+                    Err(Timeout) => (None, true),
+                    Err(Disconnected) => (None, false),
+                }),
+                (None, Some(late)) => {
+                    let found = late.wait(std::time::Duration::ZERO, &cancel)?;
+                    if found.0.is_none() {
+                        std::thread::sleep(soon);
                     }
+                    Ok(found)
                 }
-                Ok(Vec::new())
-            }));
+                (None, None) => Ok((None, false)),
+            }
+        };
+        let (next_idx, card_works, done_on_card, chunks, probs, vocab, small, cancel) = (&next_idx, &card_works, &done_on_card, &chunks, &probs, &vocab, &small, &cancel);
+        handles.push(s.spawn(move || {
+            let _working = working;
+            // Not longer than the processor needs for everything.
+            while next_idx.load(Ordering::Relaxed) < total_chunks && !cancel.load(Ordering::Relaxed) {
+                match arrives()? {
+                    (Some(encoder), _) => {
+                        card_works.store(true, Ordering::Relaxed);
+                        // The processor finishes what it has begun, and the card does the rest meanwhile.
+                        let first = next_idx.swap(total_chunks, Ordering::Relaxed).min(total_chunks);
+                        tracing::info!("The graphics card takes over at chunk {first} of {total_chunks}");
+                        let rest = &chunks[first..];
+                        let mut tell = |share: f32, _: &str| done_on_card.store(((share - 0.10) / 0.88 * rest.len() as f32).round() as usize, Ordering::Relaxed);
+                        let rest = parakeet_on_card::transcribe(audio_16k, probs, rest, &encoder, &small.decoders, &HashMap::new(), model_dir, vocab, cancel, &mut tell)?;
+                        return Ok(rest.into_iter().enumerate().map(|(n, segment)| (first + n, segment)).collect());
+                    }
+                    (None, true) => {}
+                    (None, false) => break,
+                }
+            }
+            Ok(Vec::new())
+        }));
+        while all_ended.recv_timeout(std::time::Duration::from_millis(100)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            let done = done_count.load(Ordering::Relaxed) + done_on_card.load(Ordering::Relaxed);
+            on_progress(0.10 + 0.88 * done as f32 / total_chunks as f32, &format!("Transcribing chunk {done}/{total_chunks}"));
         }
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
@@ -603,12 +654,7 @@ where
         indexed_segments.extend(res?);
     }
     indexed_segments.sort_by_key(|(idx, _)| *idx);
-    let mut segments: Vec<AsrSegment> = indexed_segments.into_iter().map(|(_, s)| s).collect();
-    let rest = &chunks[next_idx.load(Ordering::Relaxed).min(total_chunks)..];
-    if let Some(encoder) = takes_over.into_inner().unwrap().filter(|_| !rest.is_empty()) {
-        tracing::info!("The graphics card takes over with {} of {total_chunks} chunks left", rest.len());
-        segments.extend(parakeet_on_card::transcribe(audio_16k, rest, &encoder, model_dir, &vocab, &cancel, on_progress)?);
-    }
+    let segments = indexed_segments.into_iter().map(|(_, s)| s).collect();
 
     on_progress(0.98, "Done");
     Ok(TranscriptionOutput {
@@ -641,6 +687,11 @@ fn mel_frames(samples: usize) -> usize {
 
 /// Computes NeMo-compatible 128-bin log-mel spectrogram with per-feature normalization, shape (128, T).
 fn compute_nemo_log_mel_128(audio: &[f32]) -> Array2<f32> {
+    log_mel_on_threads(audio, 1)
+}
+
+/// The same on several threads.
+fn log_mel_on_threads(audio: &[f32], threads: usize) -> Array2<f32> {
     let sr = TARGET_SAMPLE_RATE as f32;
     let n_fft = 512usize;
     let win_len = 400usize; // 25ms
@@ -676,37 +727,50 @@ fn compute_nemo_log_mel_128(audio: &[f32]) -> Array2<f32> {
     let n_frames = mel_frames(pre.len());
 
     let mut out = Array2::<f32>::zeros((n_mels, n_frames));
-    let mut buf = vec![Complex::new(0.0f32, 0.0f32); n_fft];
     let n_bins = n_fft / 2 + 1;
 
-    for frame_i in 0..n_frames {
-        let start = frame_i * hop_len;
-        for c in buf.iter_mut() {
-            *c = Complex::new(0.0, 0.0);
-        }
-        for j in 0..win_len {
-            let idx = start + j;
-            let sample = if idx >= pad && idx - pad < pre.len() {
-                pre[idx - pad]
-            } else {
-                0.0
-            };
-            buf[j] = Complex::new(sample * window[j], 0.0);
-        }
-        fft.process(&mut buf);
-
-        let mut power = vec![0.0f32; n_bins];
-        for k in 0..n_bins {
-            power[k] = buf[k].norm_sqr();
-        }
-        for m in 0..n_mels {
-            let mut sum = 0.0f32;
-            let row = &mel_fb[m];
-            for k in covered[m].clone() {
-                sum += row[k] * power[k];
+    let some_frames = |first: usize, mut out: ndarray::ArrayViewMut2<f32>| {
+        let mut buf = vec![Complex::new(0.0f32, 0.0f32); n_fft];
+        for i in 0..out.ncols() {
+            let start = (first + i) * hop_len;
+            for c in buf.iter_mut() {
+                *c = Complex::new(0.0, 0.0);
             }
-            out[(m, frame_i)] = (sum + 1e-5).ln();
+            for j in 0..win_len {
+                let idx = start + j;
+                let sample = if idx >= pad && idx - pad < pre.len() {
+                    pre[idx - pad]
+                } else {
+                    0.0
+                };
+                buf[j] = Complex::new(sample * window[j], 0.0);
+            }
+            fft.process(&mut buf);
+
+            let mut power = vec![0.0f32; n_bins];
+            for k in 0..n_bins {
+                power[k] = buf[k].norm_sqr();
+            }
+            for m in 0..n_mels {
+                let mut sum = 0.0f32;
+                let row = &mel_fb[m];
+                for k in covered[m].clone() {
+                    sum += row[k] * power[k];
+                }
+                out[(m, i)] = (sum + 1e-5).ln();
+            }
         }
+    };
+    if threads <= 1 {
+        some_frames(0, out.view_mut());
+    } else {
+        let each = n_frames.div_ceil(threads);
+        std::thread::scope(|s| {
+            for (n, part) in out.axis_chunks_iter_mut(ndarray::Axis(1), each).enumerate() {
+                let some_frames = &some_frames;
+                s.spawn(move || some_frames(n * each, part));
+            }
+        });
     }
 
     // Per-feature mean/std normalization (NeMo standard)
@@ -731,28 +795,52 @@ fn compute_nemo_log_mel_128(audio: &[f32]) -> Array2<f32> {
 
 
 #[test]
-fn only_long_silence_is_listened_to_again() {
+fn features_are_the_same_on_any_number_of_threads() {
+    let audio: Vec<f32> = (0..50_000).map(|i| (i as f32 * 0.03).sin() * (i as f32 * 0.0007).cos()).collect();
+    for samples in [0, 100, 16_000, 50_000] {
+        let one = compute_nemo_log_mel_128(&audio[..samples]);
+        assert_eq!(one.ncols(), mel_frames(samples));
+        assert!([2, 5, 500].iter().all(|&n| log_mel_on_threads(&audio[..samples], n) == one), "{samples}");
+    }
+}
+
+#[test]
+fn only_unheard_speech_is_listened_to_again() {
     let sr = TARGET_SAMPLE_RATE as usize;
     let audio = vec![0.0; 60 * sr];
-    let chunk = SpeechChunk { start_sample: 10 * sr, end_sample: 34 * sr };
-    let parts = |steps: &[usize]| unheard(&audio, &chunk, &steps.iter().map(|&s| (s, 1)).collect::<Vec<_>>());
-    let every: Vec<usize> = (0..300).step_by(30).collect();
-    assert!(parts(&every).is_empty(), "short pauses");
+    let chunk = Piece { chunk: 3, sound: SpeechChunk { start_sample: 10 * sr, end_sample: 34 * sr }, before: 0 };
+    let speech = vec![0.9; audio.len().div_ceil(WINDOW)];
+    let tokens = |steps: &[usize]| steps.iter().map(|&s| (s, 1)).collect::<Vec<_>>();
+    let parts = |steps: &[usize]| unheard(&audio, &speech, &chunk, &tokens(steps));
+    let every: Vec<usize> = (0..300).step_by(12).collect();
+    assert!(parts(&every).is_empty(), "too short for a lost sentence");
     // Nothing at all, nothing at the start, in the middle, or until the end.
     for (heard, from, to) in [(0..0, 0, 300), (200..300, 0, 200), (0..100, 101, 300)] {
-        let found = parts(&heard.clone().collect::<Vec<_>>());
-        assert_eq!(found.first().unwrap().start_sample, chunk.start_sample + from * STEP, "{heard:?}");
-        assert_eq!(found.last().unwrap().end_sample, chunk.start_sample + to * STEP, "{heard:?}");
+        let found: Vec<_> = parts(&heard.clone().collect::<Vec<_>>());
+        assert!(found.iter().all(|p| p.chunk == 3 && p.before == 1), "{heard:?}");
+        let found: Vec<_> = found.iter().map(|p| p.sound).collect();
+        assert_eq!(found.first().unwrap().start_sample, chunk.sound.start_sample + from * STEP, "{heard:?}");
+        assert_eq!(found.last().unwrap().end_sample, chunk.sound.start_sample + to * STEP, "{heard:?}");
         assert!(found.windows(2).all(|p| p[0].end_sample == p[1].start_sample), "{heard:?}");
-        assert!(found.iter().all(|p| p.end_sample > p.start_sample && p.end_sample - p.start_sample <= 5 * sr), "{heard:?}");
-        assert!(found.iter().all(|p| (p.start_sample - chunk.start_sample).is_multiple_of(STEP)), "{heard:?}");
+        assert!(found.iter().all(|p| p.end_sample > p.start_sample && p.end_sample - p.start_sample <= LONGEST_PART), "{heard:?}");
+        assert!(found.iter().all(|p| (p.start_sample - chunk.sound.start_sample).is_multiple_of(STEP)), "{heard:?}");
     }
     let middle: Vec<usize> = (0..100).chain(150..300).collect();
-    assert_eq!(parts(&middle).iter().map(|p| (p.start_sample, p.end_sample)).collect::<Vec<_>>(), [(chunk.start_sample + 101 * STEP, chunk.start_sample + 150 * STEP)]);
+    let found = parts(&middle);
+    assert_eq!(found.iter().map(|p| (p.sound.start_sample, p.sound.end_sample)).collect::<Vec<_>>(), [(chunk.sound.start_sample + 101 * STEP, chunk.sound.start_sample + 150 * STEP)]);
+    // A real pause, however long. Without speech detection nobody knows.
+    let with = |probs: &[f32]| unheard(&audio, probs, &chunk, &tokens(&middle)).len();
+    assert_eq!([with(&vec![0.1; speech.len()]), with(&[])], [0, 1]);
+    // Still nothing: cut in two, up to twice.
+    let once_more = unheard(&audio, &speech, &found[0], &[]);
+    assert_eq!((once_more.len(), once_more[0].before), (2, 2));
+    assert_eq!((once_more[0].sound.start_sample, once_more[1].sound.end_sample), (found[0].sound.start_sample, found[0].sound.end_sample));
+    assert!(unheard(&audio, &speech, &found[0], &tokens(&(0..49).collect::<Vec<_>>())).is_empty(), "understood");
+    let last: Vec<_> = once_more.iter().flat_map(|p| unheard(&audio, &speech, p, &[])).collect();
+    assert!(!last.is_empty() && last.iter().all(|p| p.before == 3 && unheard(&audio, &speech, p, &[]).is_empty()));
     // The recording ends before the chunk does.
-    let short = unheard(&audio[..12 * sr], &chunk, &[]);
-    assert!(short.is_empty(), "2 s are left");
-    assert_eq!(unheard(&audio[..13 * sr], &chunk, &[]).last().unwrap().end_sample, 13 * sr);
+    assert!(unheard(&audio[..11 * sr - WINDOW], &speech, &chunk, &[]).is_empty(), "less than a second is left");
+    assert_eq!(unheard(&audio[..13 * sr], &speech, &chunk, &[]).last().unwrap().sound.end_sample, 13 * sr);
 }
 
 #[test]

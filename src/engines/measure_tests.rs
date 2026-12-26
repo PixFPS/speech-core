@@ -8,6 +8,7 @@ use std::time::Instant;
 /// MEASURE_MODEL is the folder of a Parakeet or Moonshine model, the file of a Whisper model
 /// or `voices`. MEASURE_WAV is what to listen to. MEASURE_GPU is `on`, `off` or `none`.
 /// MEASURE_ROUNDS does it again in the same process, as the next job of a running app.
+/// MEASURE_READY gets the card ready first: with `job` that time counts, otherwise it does not.
 #[test]
 #[ignore = "measures: MEASURE_MODEL, MEASURE_WAV, MEASURE_GPU and SPEECH_MODELS_DIR"]
 fn time_and_findings_of_a_model() {
@@ -29,8 +30,13 @@ fn time_and_findings_of_a_model() {
     let rounds: usize = std::env::var("MEASURE_ROUNDS").map_or(1, |n| n.parse().unwrap());
     for round in 1..=rounds {
         // As the app does it, except that no audio has to be read meanwhile.
-        let _ready = std::env::var_os("MEASURE_READY").and_then(|_| prepare(&cfg, 1)).inspect(|_| std::thread::sleep(std::time::Duration::from_secs(4)));
-        let (started, stop) = (Instant::now(), Arc::new(AtomicBool::new(false)));
+        let (began, ahead) = (Instant::now(), std::env::var_os("MEASURE_READY"));
+        let _ready = ahead.as_ref().and_then(|_| prepare(&cfg, 1));
+        let whole_job = ahead.is_some_and(|how| how == "job");
+        if _ready.is_some() && !whole_job {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+        }
+        let (started, stop) = (if whole_job { began } else { Instant::now() }, Arc::new(AtomicBool::new(false)));
         let said = |out: TranscriptionOutput| out.segments.iter().map(|s| s.text.trim()).collect::<Vec<_>>().join(" ");
         let found = if model == Path::new("voices") {
             let mut found = Vec::new();
@@ -54,7 +60,7 @@ fn time_and_findings_of_a_model() {
         let mut used = crate::compute::backends_used();
         used.sort();
         used.dedup();
-        println!("round {round}: {:.1} s for {:.1} s of audio, gpu {gpu:?}, {used:?}", started.elapsed().as_secs_f64(), audio.len() as f64 / 16e3);
+        println!("round {round}: {:.3} s for {:.1} s of audio, gpu {gpu:?}, {used:?}", started.elapsed().as_secs_f64(), audio.len() as f64 / 16e3);
         println!("FOUND {found}");
     }
 }

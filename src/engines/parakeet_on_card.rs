@@ -1,16 +1,18 @@
-//! Parakeet on an NVIDIA card. The card has to prepare for every new size of input, which
+//! Parakeet on a graphics card. The card has to prepare for every new size of input, which
 //! takes longer than the work itself. So chunks of about the same length go together, padded to one
 //! of a few widths. The processor makes the features before that and
 //! finds the words after it, on several threads, so that the card doesn't wait for either.
 use super::*;
-use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError};
+use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender};
 use std::sync::{Condvar, Mutex, Weak};
 use std::time::Duration;
 
 /// Frames of 10 ms. The last is a chunk of 30 seconds, the longest there is.
 const WIDTHS: [usize; 4] = [752, 1504, 2256, 3008];
-/// Fits the parts that are listened to again, when there is nothing longer.
-const SHORT: usize = 512;
+/// How many parts are listened to again together, and the frames they have room for. That takes
+/// 18 ms, and one of them alone 11 ms.
+const PARTS: (usize, usize) = (4, WIDTHS[0]);
+const _: () = assert!(LONGEST_PART < PARTS.1 * TARGET_SAMPLE_RATE as usize / 100);
 
 /// How many chunks one thread looks for words in at the same time. They share the range of the
 /// 8-bit model's numbers, so a word that is a close call can come out differently than on its own.
@@ -58,29 +60,70 @@ fn with_room<T>(most: usize, mut attempt: impl FnMut(usize) -> Result<T>) -> Res
 pub struct Encoder {
     session: Mutex<Session>,
     longest_at_once: usize,
+    /// DirectML prepares the whole model again for each new size, which takes seconds. So
+    /// everything gets this many frames there, one after another.
+    only_width: Option<usize>,
     /// After a failure it goes on on the processor.
     works: AtomicBool,
+    first: Mutex<Option<FirstRun>>,
+}
+
+/// What the first run was made with, and what came out. That is the first batch, unless the sound
+/// was not known yet.
+struct FirstRun {
+    feats: Array3<f32>,
+    frames: Vec<i64>,
+    found: Vec<ort::value::DynValue>,
 }
 
 impl Encoder {
-    /// Opens it and does a first run, which takes as long as opening it.
-    fn start(path: &Path, threads: usize) -> Result<Self> {
+    /// Opens it and does a first run, which takes as long as opening it. If the longest chunks are
+    /// known by then, it is done with them.
+    fn start(path: &Path, threads: usize, longest: &Mutex<Vec<Array2<f32>>>) -> Result<Self> {
         let most = longest_at_once(crate::models::gpu_pack::free_memory_mb());
-        let (session, longest_at_once) = with_room(most, |n| {
+        let ((session, first), longest_at_once) = with_room(most, |n| {
             let mut session = Session::on_cuda(path, threads)?;
-            let (feats, frames) = (Array3::<f32>::zeros((n, 128, WIDTHS[3])), Array1::from_elem(n, WIDTHS[3] as i64));
+            let (mut feats, mut lengths) = (Array3::<f32>::zeros((n, 128, WIDTHS[3])), vec![WIDTHS[3] as i64; n]);
+            let longest = longest.lock().unwrap_or_else(|e| e.into_inner());
+            let is_real = longest.len() >= n && (WIDTHS[2] + 1..=WIDTHS[3]).contains(&longest[0].ncols());
+            if is_real {
+                for ((mut row, length), own) in feats.outer_iter_mut().zip(&mut lengths).zip(longest.iter()) {
+                    row.slice_mut(ndarray::s![.., ..own.ncols()]).assign(own);
+                    *length = own.ncols() as i64;
+                }
+            }
+            drop(longest);
+            let frames = Array1::from_vec(lengths.clone());
             let tried = session.run_on_card(ort::inputs![
                 "audio_signal" => TensorRef::from_array_view(&feats)?,
                 "length" => TensorRef::from_array_view(&frames)?
             ]);
             // The input is fine, so it is the card.
-            tried.inspect_err(|e| if n == 1 || !is_full(e) { crate::compute::refusals::refused(path, "CUDA", &format!("{e:#}")) })?;
-            Ok(session)
+            let found = tried.inspect_err(|e| if n == 1 || !is_full(e) { crate::compute::refusals::refused(path, "CUDA", &format!("{e:#}")) })?;
+            Ok((session, is_real.then_some(FirstRun { feats, frames: lengths, found })))
         })?;
-        Ok(Self { session: Mutex::new(session), longest_at_once, works: AtomicBool::new(true) })
+        Ok(Self { session: Mutex::new(session), longest_at_once, only_width: None, works: AtomicBool::new(true), first: Mutex::new(first) })
+    }
+
+    /// One that is open already and has run with this many frames.
+    pub(super) fn with_one_size(session: Session, width: usize) -> Self {
+        Self { session: Mutex::new(session), longest_at_once: 1, only_width: Some(width), works: AtomicBool::new(true), first: Mutex::new(None) }
+    }
+
+    /// The first run with this size. If there is no room, the parts have to see for themselves.
+    fn try_parts(&self) {
+        let (feats, frames) = (Array3::<f32>::zeros((PARTS.0, 128, PARTS.1)), Array1::from_elem(PARTS.0, PARTS.1 as i64));
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Ok(feats), Ok(frames)) = (TensorRef::from_array_view(&feats), TensorRef::from_array_view(&frames)) {
+            let _ = session.run_on_card(ort::inputs!["audio_signal" => feats, "length" => frames]);
+        }
     }
 
     fn run(&self, feats: &Array3<f32>, frames: Vec<i64>) -> Result<Vec<ort::value::DynValue>> {
+        let first = self.first.lock().unwrap_or_else(|e| e.into_inner()).take_if(|first| first.frames == frames && first.feats == feats);
+        if let Some(first) = first {
+            return Ok(first.found);
+        }
         let frames = Array1::from_vec(frames);
         let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let found = session.run(ort::inputs![
@@ -107,32 +150,68 @@ struct Card {
     tracks: std::sync::atomic::AtomicIsize,
     state: Mutex<State>,
     changed: Condvar,
+    /// Somebody waits for it.
+    wanted: AtomicBool,
+    small: Arc<SmallModels>,
+}
+
+/// The small models that run on the processor.
+#[derive(Default)]
+pub struct SmallModels {
+    pub(super) vad: Spare,
+    pub(super) decoders: Spare,
+    /// The features of the longest chunks, if they are known before the encoder is open.
+    longest: Mutex<Vec<Array2<f32>>>,
+}
+
+/// Those that this job got ready, if it did.
+pub(super) fn small_models(encoder: &Path) -> Arc<SmallModels> {
+    let card = LAST.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+    card.filter(|card| card.path == encoder).map(|card| card.small.clone()).unwrap_or_default()
 }
 
 impl Card {
     /// Opens it on a thread of its own: that can't be stopped halfway, and nobody has to wait for it.
-    fn start(path: &Path, tracks: isize, open: impl FnOnce() -> Option<Encoder> + Send + 'static) -> Arc<Self> {
+    fn start(path: &Path, tracks: isize, open: impl FnOnce(&SmallModels) -> Option<Encoder> + Send + 'static) -> Arc<Self> {
         /// Says it even after a panic.
-        struct Tell(Arc<Card>, State);
+        struct Tell(Arc<Card>);
         impl Drop for Tell {
             fn drop(&mut self) {
-                let mut state = self.0.state();
-                if matches!(*state, State::Starting) {
-                    *state = std::mem::replace(&mut self.1, State::Failed);
-                }
-                drop(state);
-                self.0.changed.notify_all();
+                self.0.started(State::Failed);
             }
         }
-        let card = Arc::new(Self { path: path.to_path_buf(), began: std::time::Instant::now(), tracks: tracks.into(), state: Mutex::new(State::Starting), changed: Condvar::new() });
-        let mut tell = Tell(card.clone(), State::Failed);
+        let card = Arc::new(Self {
+            path: path.to_path_buf(),
+            began: std::time::Instant::now(),
+            tracks: tracks.into(),
+            state: Mutex::new(State::Starting),
+            changed: Condvar::new(),
+            wanted: AtomicBool::new(false),
+            small: Default::default(),
+        });
+        let tell = Tell(card.clone());
         std::thread::spawn(move || {
-            let tell = &mut tell; // All of it moves here.
-            if let Some(encoder) = open() {
-                tell.1 = State::Open(Arc::new(encoder));
+            let tell = &tell; // All of it moves here.
+            if let Some(encoder) = open(&tell.0.small) {
+                let encoder = Arc::new(encoder);
+                tell.0.started(State::Open(encoder.clone()));
+                // The first batch of a size takes longer. If nobody waits yet, this is the time for it.
+                if !tell.0.wanted.load(Ordering::Relaxed) {
+                    encoder.try_parts();
+                }
             }
         });
         card
+    }
+
+    /// Nothing but the first word counts, and the last track may be over by now.
+    fn started(&self, how: State) {
+        let mut state = self.state();
+        if matches!(*state, State::Starting) {
+            *state = how;
+        }
+        drop(state);
+        self.changed.notify_all();
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -142,6 +221,8 @@ impl Card {
     fn track_is_recognized(&self) {
         if self.tracks.fetch_sub(1, Ordering::Relaxed) == 1 {
             *self.state() = State::Freed;
+            self.small.vad.clear();
+            self.small.decoders.clear();
         }
     }
 
@@ -166,10 +247,37 @@ pub fn track_is_recognized() {
     }
 }
 
+/// How many chunks get their features while the card is not ready yet: enough until the others follow.
+const AHEAD: usize = 16;
+
 impl Ready {
+    /// The features of the longest chunks, if there is time for them because the card is not ready.
+    pub(super) fn meanwhile(&self, audio: &[f32], chunks: &[SpeechChunk]) -> HashMap<usize, Array2<f32>> {
+        if !matches!(*self.0.state(), State::Starting) {
+            return HashMap::new();
+        }
+        let samples = |i: usize| &audio[chunks[i].start_sample..chunks[i].end_sample.min(audio.len())];
+        let mut order: Vec<usize> = (0..chunks.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(mel_frames(samples(i).len())));
+        order.truncate(AHEAD);
+        let mut found = HashMap::new();
+        for some in order.chunks(AHEAD / 2) {
+            let made: Vec<_> = std::thread::scope(|s| {
+                let threads: Vec<_> = some.iter().map(|&i| s.spawn(move || compute_nemo_log_mel_128(samples(i)))).collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            if found.is_empty() {
+                *self.0.small.longest.lock().unwrap_or_else(|e| e.into_inner()) = made.iter().take(4).cloned().collect();
+            }
+            found.extend(some.iter().copied().zip(made));
+        }
+        found
+    }
+
     /// Nothing if the card can't do it, or not within `patience` since it was started. That is what
     /// the second value says.
     pub fn wait(&self, patience: Duration, cancel: &AtomicBool) -> Result<(Option<Arc<Encoder>>, bool)> {
+        self.0.wanted.store(true, Ordering::Relaxed);
         let mut state = self.0.state();
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -217,10 +325,27 @@ fn find_or_start(path: &Path, cfg: &TranscriptionConfig, may_start: bool, tracks
         return None;
     }
     let (of, threads) = (path.to_path_buf(), cfg.cpu_threads);
-    let card = Card::start(path, tracks.map_or(1, |n| n as isize), move || {
-        Encoder::start(&of, threads).inspect_err(|e| tracing::warn!("The graphics card did not get ready: {e:#}")).ok()
+    let card = Card::start(path, tracks.map_or(1, |n| n as isize), move |small| {
+        Encoder::start(&of, threads, &small.longest).inspect_err(|e| tracing::warn!("The graphics card did not get ready: {e:#}")).ok()
     });
     *last = Arc::downgrade(&card);
+    {
+        let (is_early, open, dir) = (tracks.is_some(), Arc::downgrade(&card.small), path.parent().unwrap_or(Path::new("")).to_path_buf());
+        std::thread::spawn(move || {
+            if let Some(open) = open.upgrade() {
+                // Otherwise somebody looks for speech already.
+                if is_early {
+                    crate::audio::vad::get_ready(&open.vad);
+                }
+                for _ in 0..decoder_threads() {
+                    match open_decoder(&dir) {
+                        Ok(decoder) => open.decoders.put(decoder),
+                        Err(_) => return, // Whoever needs it says why.
+                    }
+                }
+            }
+        });
+    }
     Some(Ready(card))
 }
 
@@ -230,10 +355,9 @@ fn plan(frames: &[usize], longest_at_once: usize, mut known: (usize, usize)) -> 
     let mut order: Vec<usize> = (0..frames.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(frames[i]));
     let mut batches = Vec::new();
-    let only_short = frames.iter().all(|&n| n <= SHORT);
     let mut rest = &order[..];
     while let Some(&longest) = rest.first() {
-        let width = if only_short { SHORT } else { WIDTHS.into_iter().find(|w| *w >= frames[longest]).unwrap_or(frames[longest]) };
+        let width = WIDTHS.into_iter().find(|w| *w >= frames[longest]).unwrap_or(frames[longest]);
         // The first batch of a size takes about twice as long. So the last few use the size before.
         if rest.len() > known.1 || width > known.0 {
             known = (width, (longest_at_once * WIDTHS[3] / width).max(1));
@@ -246,6 +370,14 @@ fn plan(frames: &[usize], longest_at_once: usize, mut known: (usize, usize)) -> 
     batches
 }
 
+fn open_decoder(model_dir: &Path) -> Result<Session> {
+    create_ort_session(&model_dir.join("decoder_joint-model.int8.onnx"), 1, false)
+}
+
+fn decoder_threads() -> usize {
+    (crate::compute::max_threads() / 2).clamp(1, 10)
+}
+
 /// What the encoder made of one batch.
 struct Encoded {
     /// (chunks, dim, width)
@@ -255,63 +387,55 @@ struct Encoded {
     steps: Vec<usize>,
 }
 
+/// What one thread looks for words in: some rows of a batch, and the pieces they hold.
+struct ToDecode {
+    all: Arc<Encoded>,
+    rows: std::ops::Range<usize>,
+    pieces: Vec<Piece>,
+    /// Its place among the others.
+    place: usize,
+    /// Takes the parts to listen to again, for each place once. It closes when all are decoded.
+    again: Sender<(usize, Vec<Part>)>,
+}
+
+/// A part to listen to again, with its features.
+type Part = (Piece, Array2<f32>);
+
+/// The words of all chunks. `probs` is what speech detection found, `spare` holds open decoders, and
+/// `ahead` the features of some chunks, if they were made before.
+#[allow(clippy::too_many_arguments)]
 pub fn transcribe(
     audio: &[f32],
+    probs: &[f32],
     chunks: &[SpeechChunk],
     encoder: &Encoder,
+    spare: &Spare,
+    ahead: &HashMap<usize, Array2<f32>>,
     model_dir: &Path,
     vocab: &[String],
     cancel: &AtomicBool,
     on_progress: &mut impl FnMut(f32, &str),
 ) -> Result<Vec<AsrSegment>> {
-    let decoders = Mutex::new(Vec::new());
-    let mut heard = listen(audio, chunks, encoder, &decoders, model_dir, vocab, cancel, on_progress)?;
-    let (of, parts): (Vec<usize>, Vec<SpeechChunk>) = heard
-        .iter()
-        .enumerate()
-        .flat_map(|(n, (i, emitted))| unheard(audio, &chunks[*i], emitted).into_iter().map(move |part| (n, part)))
-        .unzip();
-    if std::env::var_os("SPEECH_TIMING").is_some() {
-        eprintln!("[TIMING] parakeet: {} parts with {:.0} s are listened to again", parts.len(), parts.iter().map(|p| p.end_secs() - p.start_secs()).sum::<f64>());
-    }
-    if !parts.is_empty() {
-        for (part, found) in listen(audio, &parts, encoder, &decoders, model_dir, vocab, cancel, &mut |_, _| {})? {
-            let (i, emitted) = &mut heard[of[part]];
-            insert(emitted, &chunks[*i], &parts[part], found);
-        }
-    }
-    Ok(heard.into_iter().filter_map(|(i, emitted)| to_segment(emitted, vocab, &chunks[i])).collect())
-}
-
-/// The tokens of each chunk that is long enough to hold a word, with the step they were heard at.
-/// `spare` keeps the open decoders for the next time.
-#[allow(clippy::too_many_arguments)]
-fn listen(
-    audio: &[f32],
-    chunks: &[SpeechChunk],
-    encoder: &Encoder,
-    spare: &Mutex<Vec<Session>>,
-    model_dir: &Path,
-    vocab: &[String],
-    cancel: &AtomicBool,
-    on_progress: &mut impl FnMut(f32, &str),
-) -> Result<Vec<(usize, Tokens)>> {
     let began = std::time::Instant::now();
-    let samples = |i: usize| &audio[chunks[i].start_sample..chunks[i].end_sample.min(audio.len())];
+    let samples = |sound: &SpeechChunk| &audio[sound.start_sample..sound.end_sample.min(audio.len())];
     // Too short to hold a word.
-    let used: Vec<usize> = (0..chunks.len()).filter(|&i| samples(i).len() >= TARGET_SAMPLE_RATE as usize / 8).collect();
-    let frames: Vec<usize> = used.iter().map(|&i| mel_frames(samples(i).len())).collect();
+    let used: Vec<usize> = (0..chunks.len()).filter(|&i| samples(&chunks[i]).len() >= TARGET_SAMPLE_RATE as usize / 8).collect();
+    let frames: Vec<usize> = used.iter().map(|&i| mel_frames(samples(&chunks[i]).len())).collect();
     // The one it was started with.
-    let batches = plan(&frames, encoder.longest_at_once, (WIDTHS[3], encoder.longest_at_once));
+    let batches = match encoder.only_width {
+        Some(width) => (0..frames.len()).map(|i| Batch { width, rows: 1, chunks: vec![i] }).collect(),
+        None => plan(&frames, encoder.longest_at_once, (WIDTHS[3], encoder.longest_at_once)),
+    };
+    let parts_size = encoder.only_width.map_or(PARTS, |width| (1, width));
     let (total, threads) = (used.len(), crate::compute::max_threads());
     let (next, done) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
     // Two tracks can be here at the same time.
-    let (makers, decoders) = ((threads / 4).clamp(1, 5), (threads / 2).clamp(1, 10).min(total.max(1)));
+    let (makers, decoders) = ((threads / 4).clamp(1, 5), decoder_threads().min(total.max(1)));
 
-    std::thread::scope(|s| {
+    let mut heard = std::thread::scope(|s| {
         // Few wait for the card: the features of a batch are 6 MB.
         let (made, to_encode) = sync_channel::<(usize, Array3<f32>)>(3);
-        let (encoded, to_decode) = channel::<(Arc<Encoded>, std::ops::Range<usize>, &[usize])>();
+        let (encoded, to_decode) = channel::<ToDecode>();
         let to_decode = Arc::new(Mutex::new(to_decode));
         let (batches, used, frames, next, done) = (&batches, &used, &frames, &next, &done);
 
@@ -323,10 +447,15 @@ fn listen(
                 let mut feats = Array3::zeros((batch.rows, 128, batch.width));
                 // The card has nothing to do before the first one, so all make that together.
                 let each = if n == 0 { batch.chunks.len().div_ceil(makers) } else { batch.chunks.len() };
+                let threads = if n == 0 { (threads / batch.chunks.len() / 2).clamp(1, 4) } else { 1 };
                 std::thread::scope(|s| {
-                    for (mut rows, chunks) in feats.axis_chunks_iter_mut(ndarray::Axis(0), each).zip(batch.chunks.chunks(each)) {
-                        s.spawn(move || for (mut row, &i) in rows.outer_iter_mut().zip(chunks) {
-                            row.slice_mut(ndarray::s![.., ..frames[i]]).assign(&compute_nemo_log_mel_128(samples(used[i])));
+                    for (mut rows, own) in feats.axis_chunks_iter_mut(ndarray::Axis(0), each).zip(batch.chunks.chunks(each)) {
+                        s.spawn(move || for (mut row, &i) in rows.outer_iter_mut().zip(own) {
+                            let mut row = row.slice_mut(ndarray::s![.., ..frames[i]]);
+                            match ahead.get(&used[i]) {
+                                Some(feats) => row.assign(feats),
+                                None => row.assign(&log_mel_on_threads(samples(&chunks[used[i]]), threads)),
+                            }
                         });
                     }
                 });
@@ -340,14 +469,13 @@ fn listen(
 
         let card = s.spawn(move || -> Result<()> {
             let (started, mut busy) = (std::time::Instant::now(), Duration::ZERO);
-            for (n, feats) in to_encode {
+            let mut run = |feats: Array3<f32>, frames: Vec<usize>, pieces: Vec<Piece>, place: usize, again: &Sender<_>| -> Result<bool> {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(anyhow!("Transcription canceled"));
                 }
-                let batch = &batches[n];
                 let at = std::time::Instant::now();
-                let mut lengths = vec![batch.width as i64; batch.rows];
-                lengths.iter_mut().zip(&batch.chunks).for_each(|(length, &i)| *length = frames[i] as i64);
+                let mut lengths = vec![feats.dim().2 as i64; feats.dim().0];
+                lengths.iter_mut().zip(frames).for_each(|(length, frames)| *length = frames as i64);
                 let values = encoder.run(&feats, lengths)?;
                 busy += at.elapsed();
                 let shape = values[0].try_extract_tensor::<f32>()?.0;
@@ -355,12 +483,59 @@ fn listen(
                 // Without what was heard in the padding.
                 let steps = values[1].try_extract_tensor::<i64>()?.1.iter().map(|&n| (n as usize).min(width)).collect();
                 let all = Arc::new(Encoded { values, dim, width, steps });
-                for (n, chunks) in batch.chunks.chunks(TOGETHER).enumerate() {
+                // Nobody takes them after a failure. The decoders say why.
+                Ok(pieces.chunks(TOGETHER).enumerate().all(|(n, pieces)| {
                     let first = n * TOGETHER;
-                    if encoded.send((all.clone(), first..first + chunks.len(), chunks)).is_err() {
-                        return Ok(()); // The decoders say why.
+                    encoded.send(ToDecode { all: all.clone(), rows: first..first + pieces.len(), pieces: pieces.to_vec(), place: place + n, again: again.clone() }).is_ok()
+                }))
+            };
+            let (mut again, mut found) = channel();
+            for (n, feats) in to_encode {
+                let own = &batches[n].chunks;
+                let pieces = own.iter().map(|&i| Piece { chunk: used[i], sound: chunks[used[i]], before: 0 }).collect();
+                let place = batches[..n].iter().map(|b| b.chunks.len().div_ceil(TOGETHER)).sum();
+                if !run(feats, own.iter().map(|&i| frames[i]).collect(), pieces, place, &again)? {
+                    return Ok(());
+                }
+            }
+            // The parts always go together in the same way, whoever is done first. So the same
+            // recording gives the same words each time, and full batches don't have to wait.
+            loop {
+                drop(again);
+                let next;
+                (again, next) = channel();
+                let (mut early, mut waiting) = (std::collections::BTreeMap::new(), Vec::<Part>::new());
+                let (mut place, mut sent) = (0, 0);
+                loop {
+                    let more = found.recv().ok();
+                    let is_last = more.is_none();
+                    early.extend(more);
+                    while let Some(parts) = early.remove(&place) {
+                        waiting.extend(parts);
+                        place += 1;
+                    }
+                    while waiting.len() >= parts_size.0 || is_last && !waiting.is_empty() {
+                        let some: Vec<Part> = waiting.drain(..parts_size.0.min(waiting.len())).collect();
+                        let mut feats = Array3::zeros((parts_size.0, 128, parts_size.1));
+                        for (mut row, (_, own)) in feats.outer_iter_mut().zip(&some) {
+                            row.slice_mut(ndarray::s![.., ..own.ncols()]).assign(own);
+                        }
+                        if !run(feats, some.iter().map(|(_, own)| own.ncols()).collect(), some.iter().map(|(piece, _)| *piece).collect(), sent, &again)? {
+                            return Ok(());
+                        }
+                        sent += 1;
+                    }
+                    if is_last {
+                        break;
                     }
                 }
+                if sent == 0 {
+                    break;
+                }
+                if std::env::var_os("SPEECH_TIMING").is_some() {
+                    eprintln!("[TIMING] parakeet: {sent} batches with parts to listen to again");
+                }
+                found = next;
             }
             if std::env::var_os("SPEECH_TIMING").is_some() {
                 eprintln!("[TIMING] parakeet: {} batches, card busy {:.2}s of {:.2}s", batches.len(), busy.as_secs_f64(), started.elapsed().as_secs_f64());
@@ -370,15 +545,11 @@ fn listen(
 
         let workers: Vec<_> = (0..decoders).map(|_| {
             let to_decode = to_decode.clone();
-            s.spawn(move || -> Result<Vec<(usize, Tokens)>> {
-                let open = spare.lock().unwrap_or_else(|e| e.into_inner()).pop();
-                let mut decoder = match open {
-                    Some(decoder) => decoder,
-                    None => create_ort_session(&model_dir.join("decoder_joint-model.int8.onnx"), 1, false)?,
-                };
+            s.spawn(move || -> Result<Vec<(Piece, Tokens)>> {
+                let mut decoder = spare.take(|| open_decoder(model_dir))?;
                 let mut found = Vec::new();
                 loop {
-                    let Ok((all, rows, which)) = to_decode.lock().unwrap_or_else(|e| e.into_inner()).recv() else { break };
+                    let Ok(ToDecode { all, rows, pieces, place, again }) = to_decode.lock().unwrap_or_else(|e| e.into_inner()).recv() else { break };
                     let (_, values) = all.values[0].try_extract_tensor::<f32>()?;
                     let size = all.dim * all.width;
                     let values = &values[rows.start * size..rows.end * size];
@@ -387,10 +558,13 @@ fn listen(
                         out.iter_mut().enumerate().for_each(|(d, v)| *v = own[d * all.width + t]);
                     };
                     let emitted = decode_tdt(&mut decoder, &all.steps[rows], all.dim, frame, vocab.len(), cancel)?;
-                    found.extend(which.iter().map(|&i| used[i]).zip(emitted));
-                    done.fetch_add(which.len(), Ordering::Relaxed);
+                    done.fetch_add(pieces.iter().filter(|piece| piece.before == 0).count(), Ordering::Relaxed);
+                    let parts = pieces.iter().zip(&emitted).flat_map(|(piece, tokens)| unheard(audio, probs, piece, tokens));
+                    // Nobody takes them when the job was canceled or failed.
+                    let _ = again.send((place, parts.map(|part| (part, compute_nemo_log_mel_128(samples(&part.sound)))).collect()));
+                    found.extend(pieces.into_iter().zip(emitted));
                 }
-                spare.lock().unwrap_or_else(|e| e.into_inner()).push(decoder);
+                spare.put(decoder);
                 Ok(found)
             })
         }).collect();
@@ -415,10 +589,18 @@ fn listen(
         if cancel.load(Ordering::Relaxed) {
             return Err(anyhow!("Transcription canceled"));
         }
-        let mut found: Vec<_> = results.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
-        found.sort_by_key(|(i, _)| *i);
-        Ok(found)
-    })
+        Ok(results.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>())
+    })?;
+    // First each chunk, then what was heard in its parts.
+    heard.sort_by_key(|(piece, _)| (piece.chunk, piece.before, piece.sound.start_sample));
+    let mut whole: Vec<(usize, Tokens)> = Vec::new();
+    for (piece, found) in heard {
+        match whole.last_mut() {
+            Some((i, emitted)) if *i == piece.chunk => insert(emitted, &chunks[*i], &piece.sound, found),
+            _ => whole.push((piece.chunk, found)),
+        }
+    }
+    Ok(whole.into_iter().filter_map(|(i, emitted)| to_segment(emitted, vocab, &chunks[i])).collect())
 }
 
 #[test]
@@ -439,8 +621,7 @@ fn every_chunk_is_in_one_batch_it_fits_in() {
     let short_last = [vec![2900; 8], vec![700; 3]].concat();
     assert_eq!(plan(&short_last, 4, (3008, 4)).iter().map(|b| (b.width, b.rows, b.chunks.len())).collect::<Vec<_>>(), [(3008, 4, 4), (3008, 4, 4), (3008, 4, 3)]);
     assert_eq!(plan(&[700; 5], 4, (3008, 4)), [Batch { width: 752, rows: 16, chunks: (0..5).collect() }]);
-    assert_eq!(plan(&[502; 30], 4, (3008, 4)).iter().map(|b| (b.width, b.rows, b.chunks.len())).collect::<Vec<_>>(), [(512, 23, 23), (512, 23, 7)]);
-    assert_eq!(plan(&[502; 4], 4, (3008, 4)), [Batch { width: 3008, rows: 4, chunks: (0..4).collect() }]);
+    assert_eq!(plan(&[502; 4], 4, (3008, 4)), [Batch { width: 3008, rows: 4, chunks: (0..4).collect() }], "a new size for so few would take longer");
     assert!(plan(&[], 8, (3008, 8)).is_empty());
 }
 
@@ -448,7 +629,7 @@ fn every_chunk_is_in_one_batch_it_fits_in() {
 fn waiting_for_the_card_always_ends() {
     let (go, wait) = channel::<()>();
     let (soon, long, never) = (Duration::from_millis(60), Duration::from_secs(60), AtomicBool::new(false));
-    let slow = Ready(Card::start(Path::new("slow"), 1, move || { let _ = wait.recv(); None }));
+    let slow = Ready(Card::start(Path::new("slow"), 1, move |_| { let _ = wait.recv(); None }));
     assert!(matches!(slow.wait(soon, &never), Ok((None, true))), "too slow");
     let began = std::time::Instant::now();
     assert!(slow.wait(long, &AtomicBool::new(true)).is_err(), "canceled");
@@ -456,7 +637,7 @@ fn waiting_for_the_card_always_ends() {
     drop(go);
     assert!(matches!(slow.wait(long, &never), Ok((None, false))), "it can't");
     assert!(slow.0.has_failed());
-    let panics = Ready(Card::start(Path::new("panics"), 1, || panic!("on purpose")));
+    let panics = Ready(Card::start(Path::new("panics"), 1, |_| panic!("on purpose")));
     assert!(matches!(panics.wait(long, &never), Ok((None, false))));
     assert!(began.elapsed() < Duration::from_secs(30));
 }
@@ -464,7 +645,7 @@ fn waiting_for_the_card_always_ends() {
 #[test]
 fn the_last_track_frees_the_card() {
     let (go, wait) = channel::<()>();
-    let ready = Ready(Card::start(Path::new("two tracks"), 2, move || { let _ = wait.recv(); None }));
+    let ready = Ready(Card::start(Path::new("two tracks"), 2, move |_| { let _ = wait.recv(); None }));
     let is_free = || matches!(*ready.0.state(), State::Freed);
     ready.0.track_is_recognized();
     assert!(!is_free());
