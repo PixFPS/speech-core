@@ -375,37 +375,60 @@ struct Piece {
     before: usize,
 }
 
-/// Where the model heard nothing although someone speaks there: `probs` is what speech detection
-/// found in the recording. After another person takes over, the encoder sometimes finds no speech
+/// The longest part that is listened to again. If hardly anything would be left of it, that goes along.
+const LONGEST_PART: usize = 7 * TARGET_SAMPLE_RATE as usize;
+/// There is no room for a word in less.
+const SHORTEST: usize = TARGET_SAMPLE_RATE as usize / 8;
+/// How often something can be listened to again.
+const ROUNDS: usize = 3;
+
+/// What it takes to find the parts that are to be listened to again.
+#[derive(Clone, Copy)]
+struct Search<'a> {
+    audio: &'a [f32],
+    /// What speech detection found.
+    probs: &'a [f32],
+    vocab: &'a [String],
+    /// How often something can be listened to again.
+    rounds: usize,
+}
+
+/// Where the model heard nothing although someone speaks there. After another person takes over, the encoder sometimes finds no speech
 /// at all until the chunk ends, although it understands the same words on their own. These parts
 /// are to be listened to again, each so short that hardly any holds more than two people. What stays
 /// silent even then is cut in two, up to twice.
-fn unheard(audio: &[f32], probs: &[f32], piece: &Piece, emitted: &[(usize, i32)]) -> Vec<Piece> {
+fn unheard(search: &Search, piece: &Piece, emitted: &[(usize, i32)]) -> Vec<Piece> {
+    let &Search { audio, probs, vocab, rounds } = search;
     const SECOND: usize = TARGET_SAMPLE_RATE as usize;
     let sound = &piece.sound;
     let end = sound.end_sample.min(audio.len());
     let length = end.saturating_sub(sound.start_sample);
     // Shorter ones are mostly an "um" or a word said twice, which the model leaves out on purpose.
     let (least, longest) = match piece.before {
+        // The same again would bring nothing new.
+        0 if emitted.is_empty() => (SECOND / WINDOW, LONGEST_PART.min(length * 6 / 10)),
         0 => (SECOND / WINDOW, LONGEST_PART),
-        1 | 2 => (SECOND * 3 / 2 / WINDOW, (length * 6 / 10).min(4 * SECOND)),
+        n if n < rounds => (SECOND * 3 / 2 / WINDOW, (length * 6 / 10).min(4 * SECOND)),
         _ => return Vec::new(),
     };
-    let speaks = |from: usize, to: usize| (from.div_ceil(WINDOW)..to / WINDOW).filter(|&i| probs.get(i).is_none_or(|&p| p >= SPEAKS)).count() >= least;
+    let speech = |from: usize, to: usize| (from.div_ceil(WINDOW)..to / WINDOW).filter(|&i| probs.get(i).is_none_or(|&p| p >= SPEAKS)).count();
     let mut parts = Vec::new();
     let mut from = 0;
+    // The encoder can add up to two steps at the end.
     let steps = length / STEP;
-    for next in emitted.iter().map(|&(step, _)| step).chain([steps]) {
+    for (i, next) in emitted.iter().map(|&(step, _)| step).chain([steps]).enumerate() {
         let mut start_sample = sound.start_sample + from * STEP;
-        let end = if next == steps { end } else { sound.start_sample + next * STEP };
-        if speaks(start_sample, end) {
+        let end = if next >= steps { end } else { sound.start_sample + next * STEP };
+        if speech(start_sample, end) >= least && !goes_on(vocab, &emitted[i..]) {
             while start_sample < end {
                 let mut end_sample = end;
-                if end - start_sample > longest {
+                if end - start_sample > longest + SHORTEST {
                     let cut = quietest(audio, start_sample + longest / 2, start_sample + longest);
                     end_sample = start_sample + (cut - start_sample) / STEP * STEP;
                 }
-                parts.push(Piece { chunk: piece.chunk, sound: SpeechChunk { start_sample, end_sample }, before: piece.before + 1 });
+                if speech(start_sample, end_sample) > 0 {
+                    parts.push(Piece { chunk: piece.chunk, sound: SpeechChunk { start_sample, end_sample }, before: piece.before + 1 });
+                }
                 start_sample = end_sample;
             }
         }
@@ -415,18 +438,52 @@ fn unheard(audio: &[f32], probs: &[f32], piece: &Piece, emitted: &[(usize, i32)]
     parts
 }
 
-/// The longest part that is listened to again.
-const LONGEST_PART: usize = 7 * TARGET_SAMPLE_RATE as usize;
+fn text_of(vocab: &[String], token: i32) -> &str {
+    vocab.get(token as usize).map_or("", String::as_str)
+}
 
-/// Puts what was heard in a part of a chunk between the other words. The encoder can add one step
-/// at the end, which would be the first one of the next part and mix up the words there.
-fn insert(emitted: &mut Tokens, chunk: &SpeechChunk, part: &SpeechChunk, found: Tokens) {
+fn begins_word(vocab: &[String], token: i32) -> bool {
+    text_of(vocab, token).starts_with('\u{2581}')
+}
+
+fn is_mark(vocab: &[String], token: i32) -> bool {
+    matches!(text_of(vocab, token), "." | "," | "?" | "!" | ";" | ":")
+}
+
+/// Whether the word before these tokens is not over yet, as in a number that is said slowly. Other
+/// words in the middle would break it.
+fn goes_on(vocab: &[String], next: &[(usize, i32)]) -> bool {
+    next.iter().find(|&&(_, token)| !is_mark(vocab, token)).is_some_and(|&(_, token)| !begins_word(vocab, token))
+}
+
+/// Puts what was heard in a part of a chunk between the other words. Later parts come first, so that
+/// what follows is already there. The encoder can add a step at the end, which would be the first one
+/// of the next part and mix up the words there.
+fn insert(emitted: &mut Tokens, vocab: &[String], chunk: &SpeechChunk, part: &SpeechChunk, mut found: Tokens) {
     let first = (part.start_sample - chunk.start_sample) / STEP;
     let last = ((part.end_sample - chunk.start_sample).div_ceil(STEP)).saturating_sub(1).max(first);
     let at = emitted.partition_point(|&(step, _)| step < first);
-    emitted.splice(at..at, found.into_iter().map(|(step, token)| ((first + step).min(last), token)));
+    // The full stop of the sentence before the part now ends the part.
+    if emitted.get(at).is_some_and(|&(_, next)| is_mark(vocab, next)) && found.last().is_some_and(|&(_, own)| is_mark(vocab, own)) {
+        found.pop();
+    }
+    // The end of a word that began before the part does not belong to the last one.
+    let words = found.iter().position(|&(_, token)| begins_word(vocab, token)).unwrap_or(found.len());
+    emitted.splice(at..at, found.into_iter().skip(words).map(|(step, token)| ((first + step).min(last), token)));
 }
 
+/// Listens to a chunk, and again to the parts in which nothing was heard.
+fn listen_until_heard(search: &Search, chunk: &SpeechChunk, mut listen: impl FnMut(&SpeechChunk) -> Result<Tokens>) -> Result<Tokens> {
+    let whole = Piece { chunk: 0, sound: *chunk, before: 0 };
+    let mut emitted = listen(chunk)?;
+    let mut again = unheard(search, &whole, &emitted);
+    while let Some(part) = again.pop() {
+        let found = listen(&part.sound)?;
+        again.extend(unheard(search, &part, &found));
+        insert(&mut emitted, search.vocab, chunk, &part.sound, found);
+    }
+    Ok(emitted)
+}
 /// The words of one chunk, unless nothing was said.
 fn to_segment(emitted: Tokens, vocab: &[String], chunk: &SpeechChunk) -> Option<AsrSegment> {
     const STEP_SECS: f64 = STEP as f64 / TARGET_SAMPLE_RATE as f64;
@@ -492,6 +549,9 @@ where
 
     let vocab = load_vocab_txt(&model_dir.join("vocab.txt"))?;
     let vocab_size = vocab.len();
+    // The live preview hears the same seconds again and again, so it has no time for the hard cases.
+    let is_preview = !cfg.use_vad && !cfg.word_timestamps && audio_16k.len() <= 30 * TARGET_SAMPLE_RATE as usize;
+    let search = Search { audio: audio_16k, probs: &probs, vocab: &vocab, rounds: if is_preview { 1 } else { ROUNDS } };
 
     let heard = started.elapsed();
     // With less than about 3 minutes of speech, the processor alone is done sooner than a card that
@@ -508,7 +568,7 @@ where
         if std::env::var_os("SPEECH_TIMING").is_some() {
             eprintln!("[TIMING] parakeet: speech found after {:.2}s, encoder ready after {:.2}s", heard.as_secs_f64(), started.elapsed().as_secs_f64());
         }
-        let segments = parakeet_on_card::transcribe(audio_16k, &probs, &chunks, &encoder, &small.decoders, &feats, model_dir, &vocab, &cancel, on_progress)?;
+        let segments = parakeet_on_card::transcribe(&search, &chunks, &encoder, &small.decoders, &feats, model_dir, &cancel, on_progress)?;
         on_progress(0.98, "Done");
         return Ok(TranscriptionOutput { segments, detected_language: Some("en".to_string()), model_label: model_name.to_string(), corrections: Vec::new() });
     }
@@ -528,8 +588,8 @@ where
     };
     let enc_threads = (cfg.cpu_threads / n_workers).max(1);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    // Chunks the processor is done with, and those the card is.
-    let (done_count, done_on_card) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+    // Chunks the processor is done with, and how many the card is, as the bits of a fraction.
+    let (done_count, done_on_card) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicU32::new(0));
     let total_chunks = chunks.len();
     on_progress(
         0.10,
@@ -548,7 +608,7 @@ where
         let mut local_segments = Vec::new();
         let mut listen = |chunk: &SpeechChunk| -> Result<Tokens> {
             let slice = &audio_16k[chunk.start_sample..chunk.end_sample.min(audio_16k.len())];
-            if slice.len() < TARGET_SAMPLE_RATE as usize / 8 {
+            if slice.len() < SHORTEST {
                 return Ok(Vec::new());
             }
             let enc_out = encode(&mut encoder, compute_nemo_log_mel_128(slice))?;
@@ -574,14 +634,7 @@ where
                 break;
             }
             let chunk = &chunks[idx];
-            let whole = Piece { chunk: idx, sound: *chunk, before: 0 };
-            let mut emitted = listen(chunk)?;
-            let mut again = unheard(audio_16k, &probs, &whole, &emitted);
-            while let Some(part) = again.pop() {
-                let found = listen(&part.sound)?;
-                again.extend(unheard(audio_16k, &probs, &part, &found));
-                insert(&mut emitted, chunk, &part.sound, found);
-            }
+            let emitted = listen_until_heard(&search, chunk, &mut listen)?;
             if let Some(segment) = to_segment(emitted, &vocab, chunk) {
                 local_segments.push((idx, segment));
             }
@@ -620,7 +673,7 @@ where
                 (None, None) => Ok((None, false)),
             }
         };
-        let (next_idx, card_works, done_on_card, chunks, probs, vocab, small, cancel) = (&next_idx, &card_works, &done_on_card, &chunks, &probs, &vocab, &small, &cancel);
+        let (next_idx, card_works, done_on_card, chunks, search, small, cancel) = (&next_idx, &card_works, &done_on_card, &chunks, &search, &small, &cancel);
         handles.push(s.spawn(move || {
             let _working = working;
             // Not longer than the processor needs for everything.
@@ -632,8 +685,8 @@ where
                         let first = next_idx.swap(total_chunks, Ordering::Relaxed).min(total_chunks);
                         tracing::info!("The graphics card takes over at chunk {first} of {total_chunks}");
                         let rest = &chunks[first..];
-                        let mut tell = |share: f32, _: &str| done_on_card.store(((share - 0.10) / 0.88 * rest.len() as f32).round() as usize, Ordering::Relaxed);
-                        let rest = parakeet_on_card::transcribe(audio_16k, probs, rest, &encoder, &small.decoders, &HashMap::new(), model_dir, vocab, cancel, &mut tell)?;
+                        let mut tell = |share: f32, _: &str| done_on_card.store(((share - 0.10) / 0.88 * rest.len() as f32).to_bits(), Ordering::Relaxed);
+                        let rest = parakeet_on_card::transcribe(search, rest, &encoder, &small.decoders, &HashMap::new(), model_dir, cancel, &mut tell)?;
                         return Ok(rest.into_iter().enumerate().map(|(n, segment)| (first + n, segment)).collect());
                     }
                     (None, true) => {}
@@ -643,8 +696,8 @@ where
             Ok(Vec::new())
         }));
         while all_ended.recv_timeout(std::time::Duration::from_millis(100)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-            let done = done_count.load(Ordering::Relaxed) + done_on_card.load(Ordering::Relaxed);
-            on_progress(0.10 + 0.88 * done as f32 / total_chunks as f32, &format!("Transcribing chunk {done}/{total_chunks}"));
+            let done = done_count.load(Ordering::Relaxed) as f32 + f32::from_bits(done_on_card.load(Ordering::Relaxed));
+            on_progress(0.10 + 0.88 * done / total_chunks as f32, &format!("Transcribing chunk {}/{total_chunks}", done as usize));
         }
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
@@ -804,14 +857,21 @@ fn features_are_the_same_on_any_number_of_threads() {
     }
 }
 
+#[cfg(test)]
+fn vocab(pieces: &[&str]) -> Vec<String> {
+    pieces.iter().map(|p| p.replace('_', "\u{2581}")).collect()
+}
+
 #[test]
 fn only_unheard_speech_is_listened_to_again() {
     let sr = TARGET_SAMPLE_RATE as usize;
     let audio = vec![0.0; 60 * sr];
     let chunk = Piece { chunk: 3, sound: SpeechChunk { start_sample: 10 * sr, end_sample: 34 * sr }, before: 0 };
     let speech = vec![0.9; audio.len().div_ceil(WINDOW)];
+    let vocab = vocab(&["_a", "_b"]);
     let tokens = |steps: &[usize]| steps.iter().map(|&s| (s, 1)).collect::<Vec<_>>();
-    let parts = |steps: &[usize]| unheard(&audio, &speech, &chunk, &tokens(steps));
+    let search = Search { audio: &audio, probs: &speech, vocab: &vocab, rounds: ROUNDS };
+    let parts = |steps: &[usize]| unheard(&search, &chunk, &tokens(steps));
     let every: Vec<usize> = (0..300).step_by(12).collect();
     assert!(parts(&every).is_empty(), "too short for a lost sentence");
     // Nothing at all, nothing at the start, in the middle, or until the end.
@@ -822,52 +882,127 @@ fn only_unheard_speech_is_listened_to_again() {
         assert_eq!(found.first().unwrap().start_sample, chunk.sound.start_sample + from * STEP, "{heard:?}");
         assert_eq!(found.last().unwrap().end_sample, chunk.sound.start_sample + to * STEP, "{heard:?}");
         assert!(found.windows(2).all(|p| p[0].end_sample == p[1].start_sample), "{heard:?}");
-        assert!(found.iter().all(|p| p.end_sample > p.start_sample && p.end_sample - p.start_sample <= LONGEST_PART), "{heard:?}");
+        assert!(found.iter().all(|p| (SHORTEST..=LONGEST_PART + SHORTEST).contains(&(p.end_sample - p.start_sample))), "{heard:?}");
         assert!(found.iter().all(|p| (p.start_sample - chunk.sound.start_sample).is_multiple_of(STEP)), "{heard:?}");
     }
     let middle: Vec<usize> = (0..100).chain(150..300).collect();
     let found = parts(&middle);
     assert_eq!(found.iter().map(|p| (p.sound.start_sample, p.sound.end_sample)).collect::<Vec<_>>(), [(chunk.sound.start_sample + 101 * STEP, chunk.sound.start_sample + 150 * STEP)]);
     // A real pause, however long. Without speech detection nobody knows.
-    let with = |probs: &[f32]| unheard(&audio, probs, &chunk, &tokens(&middle)).len();
+    let with = |probs: &[f32]| unheard(&Search { probs, ..search }, &chunk, &tokens(&middle)).len();
     assert_eq!([with(&vec![0.1; speech.len()]), with(&[])], [0, 1]);
     // Still nothing: cut in two, up to twice.
-    let once_more = unheard(&audio, &speech, &found[0], &[]);
+    let once_more = unheard(&search, &found[0], &[]);
     assert_eq!((once_more.len(), once_more[0].before), (2, 2));
     assert_eq!((once_more[0].sound.start_sample, once_more[1].sound.end_sample), (found[0].sound.start_sample, found[0].sound.end_sample));
-    assert!(unheard(&audio, &speech, &found[0], &tokens(&(0..49).collect::<Vec<_>>())).is_empty(), "understood");
-    let last: Vec<_> = once_more.iter().flat_map(|p| unheard(&audio, &speech, p, &[])).collect();
-    assert!(!last.is_empty() && last.iter().all(|p| p.before == 3 && unheard(&audio, &speech, p, &[]).is_empty()));
+    assert!(unheard(&search, &found[0], &tokens(&(0..49).collect::<Vec<_>>())).is_empty(), "understood");
+    let last: Vec<_> = once_more.iter().flat_map(|p| unheard(&search, p, &[])).collect();
+    assert!(!last.is_empty() && last.iter().all(|p| p.before == ROUNDS && unheard(&search, p, &[]).is_empty()));
+    assert!(unheard(&Search { rounds: 1, ..search }, &found[0], &[]).is_empty(), "the preview has no time");
+    // All of a short chunk again would bring nothing new.
+    let short = Piece { sound: SpeechChunk { start_sample: 0, end_sample: 5 * sr }, ..chunk };
+    assert_eq!(unheard(&search, &short, &[]).len(), 2);
     // The recording ends before the chunk does.
-    assert!(unheard(&audio[..11 * sr - WINDOW], &speech, &chunk, &[]).is_empty(), "less than a second is left");
-    assert_eq!(unheard(&audio[..13 * sr], &speech, &chunk, &[]).last().unwrap().sound.end_sample, 13 * sr);
+    assert!(unheard(&Search { audio: &audio[..11 * sr - WINDOW], ..search }, &chunk, &[]).is_empty(), "less than a second is left");
+    assert_eq!(unheard(&Search { audio: &audio[..13 * sr], ..search }, &chunk, &[]).last().unwrap().sound.end_sample, 13 * sr);
+}
+
+/// Every length of a part and every place of its last words, at the end of a recording.
+#[test]
+fn parts_stay_in_the_recording_and_hold_speech() {
+    let vocab = vocab(&["_a"]);
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) as usize % n
+    };
+    // 401 frames, of which the encoder makes 51 steps, although the sound only has 49.
+    let mut cases = vec![(63_900, 1, vec![18, 50], 300)];
+    for _ in 0..20_000 {
+        let length = 4_000 + next(476_000);
+        let mut heard: Vec<usize> = (0..next(4)).map(|_| next(length / STEP + 2)).collect();
+        heard.sort();
+        cases.push((length, next(ROUNDS + 1), heard, next(1_000)));
+    }
+    for (length, before, heard, quiet) in cases {
+        let audio: Vec<f32> = (0..length).map(|i| if i / 9_000 % 3 == 0 { 0.0 } else { 0.1 }).collect();
+        // Someone speaks until there, or all the time.
+        let probs: Vec<f32> = (0..length.div_ceil(WINDOW)).map(|i| if i < quiet { 0.9 } else { 0.1 }).collect();
+        let piece = Piece { chunk: 0, sound: SpeechChunk { start_sample: 0, end_sample: length }, before };
+        let emitted: Vec<_> = heard.iter().map(|&step| (step, 0)).collect();
+        for part in unheard(&Search { audio: &audio, probs: &probs, vocab: &vocab, rounds: ROUNDS }, &piece, &emitted) {
+            let SpeechChunk { start_sample, end_sample } = part.sound;
+            let what = format!("{length} {before} {heard:?} {quiet}: {start_sample} to {end_sample}");
+            assert!(end_sample <= length && end_sample - start_sample >= SHORTEST && end_sample - start_sample <= LONGEST_PART + SHORTEST, "{what}");
+            assert!(probs[start_sample.div_ceil(WINDOW)..end_sample / WINDOW].iter().any(|&p| p >= SPEAKS), "nobody speaks: {what}");
+        }
+    }
 }
 
 #[test]
 fn words_heard_later_come_in_their_place() {
-    let vocab = ["\u{2581}one", "\u{2581}two", "\u{2581}thr", "ee", "\u{2581}four"].map(String::from);
+    let vocab = vocab(&["_one", "_two", "_thr", "ee", "_four", ".", "_1", "9", "_nineteen"]);
     let at = |step: usize| step * STEP;
     let chunk = SpeechChunk { start_sample: at(1000), end_sample: at(1300) };
+    let part = |start: usize| SpeechChunk { start_sample: at(1000 + start), end_sample: at(1050 + start) };
+    let said = |emitted: Tokens| to_segment(emitted, &vocab, &chunk).unwrap();
     let mut emitted = vec![(2, 0), (290, 4)];
-    // The later part first: the order must not matter.
-    for (start, found) in [(150, vec![(40, 2), (41, 3)]), (100, vec![(5, 1)]), (200, vec![])] {
-        insert(&mut emitted, &chunk, &SpeechChunk { start_sample: at(1000 + start), end_sample: at(1050 + start) }, found);
+    for (start, found) in [(200, vec![]), (150, vec![(40, 2), (41, 3)]), (100, vec![(5, 1)])] {
+        insert(&mut emitted, &vocab, &chunk, &part(start), found);
     }
-    let said = to_segment(emitted, &vocab, &chunk).unwrap();
-    assert_eq!(said.text, "one two three four");
-    let starts: Vec<f64> = said.words.iter().map(|w| (w.start * 100.0).round() / 100.0).collect();
+    let heard = said(emitted);
+    assert_eq!(heard.text, "one two three four");
+    let starts: Vec<f64> = heard.words.iter().map(|w| (w.start * 100.0).round() / 100.0).collect();
     assert_eq!(starts, [80.16, 88.4, 95.2, 103.2]);
     // A word that ends in the added step stays in front of the next part, whichever comes first.
     for order in [[0, 1], [1, 0]] {
         let parts = [(100, vec![(49, 2), (50, 3)]), (150, vec![(0, 4)])];
         let mut emitted = Tokens::new();
         for (start, found) in order.map(|i| parts[i].clone()) {
-            insert(&mut emitted, &chunk, &SpeechChunk { start_sample: at(1000 + start), end_sample: at(1050 + start) }, found);
+            insert(&mut emitted, &vocab, &chunk, &part(start), found);
         }
-        assert_eq!(to_segment(emitted, &vocab, &chunk).unwrap().text, "three four", "{order:?}");
+        assert_eq!(said(emitted).text, "three four", "{order:?}");
+    }
+    // One full stop, but none of a sentence between two parts is lost.
+    let mut emitted = vec![(10, 0), (250, 5), (260, 4)];
+    insert(&mut emitted, &vocab, &chunk, &part(150), vec![(3, 1), (9, 5)]);
+    insert(&mut emitted, &vocab, &chunk, &part(100), vec![(3, 5), (5, 8), (9, 5)]);
+    assert_eq!(said(emitted).text, "one nineteen. two. four");
+    // A number said slowly stays in one piece.
+    let audio = vec![0.0; at(1300)];
+    let whole = Piece { chunk: 0, sound: chunk, before: 0 };
+    let parts = |tokens: &[(usize, i32)]| unheard(&Search { audio: &audio, probs: &[], vocab: &vocab, rounds: ROUNDS }, &whole, tokens).len();
+    let rest: Vec<_> = (60..300).step_by(10).map(|step| (step, 0)).collect();
+    for (tokens, count) in [(vec![(10, 6), (50, 7)], 0), (vec![(10, 6), (50, 5), (52, 7)], 0), (vec![(10, 6), (50, 5)], 1), (vec![(10, 6), (50, 8)], 1)] {
+        assert_eq!(parts(&[tokens.clone(), rest.clone()].concat()), count, "{tokens:?}");
     }
 }
 
+/// The model hears nothing after the first words of a chunk, and in parts of over three seconds.
+#[test]
+fn the_processor_listens_until_it_hears_something() {
+    let vocab = vocab(&["_first", "_again"]);
+    let audio = vec![0.0; 40 * TARGET_SAMPLE_RATE as usize];
+    let chunk = SpeechChunk { start_sample: 0, end_sample: 20 * TARGET_SAMPLE_RATE as usize };
+    let search = Search { audio: &audio, probs: &[], vocab: &vocab, rounds: ROUNDS };
+    let mut calls = 0;
+    let heard = listen_until_heard(&search, &chunk, |sound| {
+        calls += 1;
+        let is_short = sound.end_secs() - sound.start_secs() <= 3.0;
+        Ok(if calls == 1 { vec![(0, 0)] } else if is_short { vec![(1, 1)] } else { Vec::new() })
+    }).unwrap();
+    let text = to_segment(heard, &vocab, &chunk).unwrap().text;
+    assert!(text.starts_with("first again again again") && calls > 8, "{calls} times: {text}");
+    // Someone sings.
+    for (rounds, most) in [(1, 40.1), (ROUNDS, 80.1)] {
+        let mut seconds = 0.0;
+        let heard = listen_until_heard(&Search { rounds, ..search }, &chunk, |sound| { seconds += sound.end_secs() - sound.start_secs(); Ok(Vec::new()) }).unwrap();
+        assert!(heard.is_empty() && seconds < most, "{seconds}");
+    }
+    assert!(listen_until_heard(&search, &chunk, |_| Err(anyhow!("broken"))).is_err());
+}
 #[test]
 fn the_processor_uses_the_encoder_that_is_there() {
     let dir = std::env::temp_dir().join(format!("speech-core-encoder-{}", std::process::id()));
