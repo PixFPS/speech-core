@@ -320,6 +320,10 @@ fn merge_into_asr_chunks(spans: &[SpeechChunk], audio: &[f32], max_chunk_secs: f
                 }
             }
             let cur_end = if e - s > max_samples { quietest(audio, s + max_samples / 2, s + max_samples) } else { e };
+            // The short rest of a long region can lie wholly in the padding of the next one.
+            while merged.last().is_some_and(|last| s <= last.start_sample) {
+                merged.pop();
+            }
             // Padded regions overlap at short pauses. Cut there, or both chunks repeat the word.
             if let Some(last) = merged.last_mut() {
                 last.end_sample = last.end_sample.min(s);
@@ -486,4 +490,15 @@ fn what_nobody_is_sure_about_comes_in_chunks() {
     if resolve_silero_vad().is_none() {
         assert_eq!(chunks.iter().map(|c| c.end_sample - c.start_sample).sum::<usize>(), hum.len());
     }
+}
+
+#[test]
+fn a_short_rest_within_the_next_region_is_no_chunk() {
+    let audio = vec![0.0; 992_000];
+    let spans = [(0, 483_200), (478_000, 992_000)].map(|(start_sample, end_sample)| SpeechChunk { start_sample, end_sample });
+    let chunks = merge_into_asr_chunks(&spans, &audio, 30.0);
+    assert!(chunks.iter().all(|c| c.start_sample < c.end_sample), "{chunks:?}");
+    // Nothing is left out or heard twice.
+    assert!(chunks.windows(2).all(|two| two[0].end_sample == two[1].start_sample), "{chunks:?}");
+    assert_eq!((chunks[0].start_sample, chunks.last().unwrap().end_sample), (0, 992_000));
 }
