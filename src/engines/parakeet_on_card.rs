@@ -128,15 +128,25 @@ impl Encoder {
             return Ok(first.found);
         }
         let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let mut why = None;
+        if session.uses_gpu() {
+            let all = Array1::from_vec(frames.clone());
+            match session.run_on_card(ort::inputs!["audio_signal" => TensorRef::from_array_view(feats)?, "length" => TensorRef::from_array_view(&all)?]) {
+                Ok(found) => {
+                    self.works.store(session.uses_gpu(), Ordering::Relaxed);
+                    return Ok(found);
+                }
+                Err(e) => why = Some(e),
+            }
+        }
+        self.works.store(false, Ordering::Relaxed);
         // The processor needs no fixed size, and would work on what is empty for nothing.
-        let (small, frames) = if session.uses_gpu() { (None, frames) } else { (Some(only_used(feats, used)), frames[..used.len()].to_vec()) };
-        let frames = Array1::from_vec(frames);
-        let found = session.run(ort::inputs![
-            "audio_signal" => TensorRef::from_array_view(small.as_ref().unwrap_or(feats))?,
-            "length" => TensorRef::from_array_view(&frames)?
-        ]);
-        self.works.store(session.uses_gpu(), Ordering::Relaxed);
-        found
+        let (feats, frames) = (only_used(feats, used), Array1::from_vec(frames[..used.len()].to_vec()));
+        let inputs = ort::inputs!["audio_signal" => TensorRef::from_array_view(&feats)?, "length" => TensorRef::from_array_view(&frames)?];
+        match why {
+            Some(why) => session.retry_on_processor(&why, inputs),
+            None => session.run(inputs),
+        }
     }
 }
 
@@ -499,7 +509,8 @@ impl Progress {
 /// Puts the parts that `found` brings into groups and makes their features, round after round. They
 /// always go together in the same way, whoever is done first. So the same recording gives the same
 /// words each time, and full groups don't have to wait.
-fn gather(audio: &[f32], (rows, width): (usize, usize), mut found: std::sync::mpsc::Receiver<(usize, Vec<Piece>)>, groups: SyncSender<Group>) {
+fn gather(audio: &[f32], (rows, width): (usize, usize), mut found: std::sync::mpsc::Receiver<(usize, Vec<Piece>)>, groups: SyncSender<Group>, progress: &Progress) {
+    let mut allowance = Allowance::default();
     loop {
         let (again, next) = channel();
         let (mut early, mut waiting) = (std::collections::BTreeMap::new(), Vec::<Piece>::new());
@@ -508,7 +519,9 @@ fn gather(audio: &[f32], (rows, width): (usize, usize), mut found: std::sync::mp
             let more = found.recv().ok();
             let is_last = more.is_none();
             early.extend(more);
-            while let Some(parts) = early.remove(&place) {
+            while let Some(mut parts) = early.remove(&place) {
+                parts.retain(|part| allowance.allows(part));
+                progress.parts[0].fetch_add(parts.len(), Ordering::Relaxed);
                 waiting.extend(parts);
                 place += 1;
             }
@@ -621,7 +634,7 @@ fn listen_together<M: Models>(
             });
         }
         drop(made);
-        s.spawn(move || gather(audio, parts_size, found, grouped));
+        s.spawn(move || gather(audio, parts_size, found, grouped, progress));
 
         let card = s.spawn(move || -> Result<()> {
             let (started, mut busy) = (std::time::Instant::now(), Duration::ZERO);
@@ -667,7 +680,6 @@ fn listen_together<M: Models>(
                     let Ok(ToDecode { all, rows, pieces, place, again }) = to_decode.lock().unwrap_or_else(|e| e.into_inner()).recv() else { break };
                     let emitted = models.decode(&mut decoder, &all, rows)?;
                     let parts: Vec<Piece> = pieces.iter().zip(&emitted).flat_map(|(piece, tokens)| unheard(search, piece, tokens)).collect();
-                    progress.parts[0].fetch_add(parts.len(), Ordering::Relaxed);
                     let is_part = pieces[0].before > 0;
                     if is_part { &progress.parts[1] } else { &progress.chunks }.fetch_add(pieces.len(), Ordering::Relaxed);
                     // Nobody takes them when the job was canceled or failed.
@@ -704,18 +716,16 @@ fn listen_together<M: Models>(
         }
         Ok(results.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>())
     })?;
-    // First each chunk, then what was heard in its parts, the last one first.
-    heard.sort_by_key(|(piece, _)| (piece.chunk, piece.before, std::cmp::Reverse(piece.sound.start_sample)));
-    let mut whole: Vec<(usize, Tokens)> = Vec::new();
-    for (piece, found) in heard {
-        match whole.last_mut() {
-            Some((i, emitted)) if *i == piece.chunk => insert(emitted, search.vocab, &chunks[*i], &piece.sound, found),
-            _ => whole.push((piece.chunk, found)),
-        }
+    // First each chunk, then what was heard in its parts.
+    heard.sort_by_key(|(piece, _)| (piece.chunk, piece.before));
+    let mut heard = heard.into_iter().peekable();
+    let mut segments = Vec::new();
+    while let Some((whole, emitted)) = heard.next() {
+        let parts = std::iter::from_fn(|| heard.next_if(|(part, _)| part.chunk == whole.chunk)).collect();
+        segments.extend(to_segment(put_together(emitted, search.vocab, &whole.sound, parts), search.vocab, &whole.sound));
     }
-    Ok(whole.into_iter().filter_map(|(i, emitted)| to_segment(emitted, search.vocab, &chunks[i])).collect())
+    Ok(segments)
 }
-
 /// Hears a word every half second, but nothing in the second half of anything over ten seconds.
 #[cfg(test)]
 struct Fake {

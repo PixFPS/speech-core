@@ -66,7 +66,8 @@ pub(crate) fn get_ready(spare: &Spare) {
     }
 }
 
-/// The same, and how likely each window of `WINDOW` samples holds speech, if Silero is there.
+/// The same, and how likely each window of `WINDOW` samples holds speech. Without Silero that is 0 or
+/// 1, by the loudness.
 pub(crate) fn find_speech(audio: &[f32], max_chunk_secs: f64, min_silence_ms: u64, speech_pad_ms: u64, spare: &Spare) -> (Vec<SpeechChunk>, Vec<f32>) {
     let mut heard = Vec::new();
     let chunks = find_chunks(audio, max_chunk_secs, min_silence_ms, speech_pad_ms, spare, &mut heard);
@@ -82,9 +83,13 @@ fn find_chunks(audio: &[f32], max_chunk_secs: f64, min_silence_ms: u64, speech_p
         *heard = probs;
         speech_spans(heard, audio.len(), min_silence_ms, speech_pad_ms)
     });
-    let trusted = silero.is_some();
-    let raw_spans =
-        silero.unwrap_or_else(|| run_energy_vad(audio, min_silence_ms, speech_pad_ms));
+    // Nor is there any in digital silence.
+    let trusted = silero.is_some() || audio.iter().all(|&s| s == 0.0);
+    let mut raw_spans = silero.unwrap_or_else(|| {
+        let spans = run_energy_vad(audio, min_silence_ms, speech_pad_ms);
+        *heard = loudness(audio, &spans);
+        spans
+    });
 
     // When Silero hears no speech, there is none: decoding silence only makes the
     // recognizer invent text ("You know," on repeat). The rough energy fallback
@@ -93,13 +98,19 @@ fn find_chunks(audio: &[f32], max_chunk_secs: f64, min_silence_ms: u64, speech_p
         return Vec::new();
     }
     if raw_spans.is_empty() {
-        return vec![SpeechChunk {
-            start_sample: 0,
-            end_sample: audio.len(),
-        }];
+        raw_spans.push(SpeechChunk { start_sample: 0, end_sample: audio.len() });
     }
 
     merge_into_asr_chunks(&raw_spans, audio, max_chunk_secs)
+}
+
+/// What Silero would say about each window if it heard speech only in the `spans`.
+fn loudness(audio: &[f32], spans: &[SpeechChunk]) -> Vec<f32> {
+    let mut probs = vec![0.0; audio.len().div_ceil(WINDOW)];
+    for span in spans {
+        probs[span.start_sample / WINDOW..span.end_sample.div_ceil(WINDOW)].fill(1.0);
+    }
+    probs
 }
 
 /// Samples Silero looks at in one step: 32 ms.
@@ -448,4 +459,31 @@ fn parts_hear_what_one_run_hears() {
     let same = a.iter().filter(|s| b.contains(s)).count();
     println!("one run {one:.2} s, parts {:.2} s, {off} of {windows} windows off by more than 0.05, at most {most:.3}, {same} of {} spans the same", started.elapsed().as_secs_f64() - one, a.len());
     assert!(same * 100 >= a.len() * 90 && off * 100 < windows);
+}
+
+#[test]
+fn without_silero_the_loudness_says_where_speech_is() {
+    let sr = TARGET_SAMPLE_RATE as usize;
+    // Ten seconds of a tone after ten of nothing.
+    let audio: Vec<f32> = (0..20 * sr + 100).map(|i| if i < 10 * sr { 0.0 } else { (i as f32 * 0.1).sin() * 0.2 }).collect();
+    let probs = loudness(&audio, &run_energy_vad(&audio, 450, 250));
+    assert_eq!(probs.len(), audio.len().div_ceil(WINDOW));
+    assert!(probs[..9 * sr / WINDOW].iter().all(|&p| p < SPEAKS) && probs[10 * sr / WINDOW + 1..].iter().all(|&p| p >= SPEAKS));
+    let silence = vec![0.0; 20 * sr];
+    assert!(loudness(&silence, &run_energy_vad(&silence, 450, 250)).iter().all(|&p| p < SPEAKS));
+}
+
+/// Without Silero nothing is left out because it is quiet, but digital silence is nothing.
+#[test]
+fn what_nobody_is_sure_about_comes_in_chunks() {
+    let minutes = 60 * TARGET_SAMPLE_RATE as usize;
+    let find = |audio: &[f32]| find_speech(audio, 30.0, 450, 250, &Spare::default());
+    assert!(find(&vec![0.0; 5 * minutes]).0.is_empty());
+    let hum: Vec<f32> = (0..3 * minutes).map(|i| (i as f32 * 0.05).sin() * 5e-5).collect();
+    let (chunks, probs) = find(&hum);
+    assert_eq!(probs.len(), hum.len().div_ceil(WINDOW));
+    assert!(chunks.iter().all(|c| c.end_sample - c.start_sample <= minutes / 2), "{chunks:?}");
+    if resolve_silero_vad().is_none() {
+        assert_eq!(chunks.iter().map(|c| c.end_sample - c.start_sample).sum::<usize>(), hum.len());
+    }
 }

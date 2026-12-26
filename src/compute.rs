@@ -248,6 +248,25 @@ impl Session {
         found
     }
 
+    /// After `run_on_card` failed: the same on the processor, which stays with it. The input can be
+    /// another one, because padding that helps a card only costs time here.
+    pub fn retry_on_processor<'i, 'v: 'i, const N: usize>(&mut self, why: &anyhow::Error, inputs: impl Into<SessionInputs<'i, 'v, N>>) -> Result<Vec<DynValue>> {
+        let card = self.leave_card(&why.to_string())?;
+        let found = self.run(inputs)?;
+        // Only now it is clear that the input was fine.
+        refusals::refused(&self.path, card, &why.to_string());
+        Ok(found)
+    }
+
+    /// Opens it on the processor instead, and returns where it was.
+    fn leave_card(&mut self, why: &str) -> Result<&'static str> {
+        tracing::warn!("{} inference failed for {} ({why}). Retrying on CPU.", self.backend, self.path.display());
+        self.inner = Self::open(&self.path, self.threads, false, self.needs)?.0;
+        self.gpu = false;
+        record_backend(&self.path, "CPU");
+        Ok(std::mem::replace(&mut self.backend, "CPU"))
+    }
+
     fn make(path: &Path, threads: usize, gpu: bool, needs: Needs) -> Result<Self> {
         let threads = threads.clamp(1, max_threads());
         let (inner, backend) = Self::open(path, threads, gpu, needs)?;
@@ -277,15 +296,7 @@ impl Session {
         };
         match infer(&mut self.inner) {
             Err(e) if self.gpu && !self.only_card => {
-                tracing::warn!(
-                    "{} inference failed for {} ({e}). Retrying on CPU.",
-                    self.backend,
-                    self.path.display()
-                );
-                self.inner = Self::open(&self.path, self.threads, false, self.needs)?.0;
-                self.gpu = false;
-                let card = std::mem::replace(&mut self.backend, "CPU");
-                record_backend(&self.path, "CPU");
+                let card = self.leave_card(&e.to_string())?;
                 let found = infer(&mut self.inner)?;
                 // Only now it is clear that the input was fine.
                 refusals::refused(&self.path, card, &e.to_string());
