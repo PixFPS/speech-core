@@ -396,11 +396,13 @@ fn unheard(audio: &[f32], chunk: &SpeechChunk, emitted: &[(usize, i32)]) -> Vec<
     parts
 }
 
-/// Puts what was heard in a part of a chunk between the other words.
+/// Puts what was heard in a part of a chunk between the other words. The encoder can add one step
+/// at the end, which would be the first one of the next part and mix up the words there.
 fn insert(emitted: &mut Tokens, chunk: &SpeechChunk, part: &SpeechChunk, found: Tokens) {
     let first = (part.start_sample - chunk.start_sample) / STEP;
+    let last = ((part.end_sample - chunk.start_sample).div_ceil(STEP)).saturating_sub(1).max(first);
     let at = emitted.partition_point(|&(step, _)| step < first);
-    emitted.splice(at..at, found.into_iter().map(|(step, token)| (first + step, token)));
+    emitted.splice(at..at, found.into_iter().map(|(step, token)| ((first + step).min(last), token)));
 }
 
 /// The words of one chunk, unless nothing was said.
@@ -767,6 +769,15 @@ fn words_heard_later_come_in_their_place() {
     assert_eq!(said.text, "one two three four");
     let starts: Vec<f64> = said.words.iter().map(|w| (w.start * 100.0).round() / 100.0).collect();
     assert_eq!(starts, [80.16, 88.4, 95.2, 103.2]);
+    // A word that ends in the added step stays in front of the next part, whichever comes first.
+    for order in [[0, 1], [1, 0]] {
+        let parts = [(100, vec![(49, 2), (50, 3)]), (150, vec![(0, 4)])];
+        let mut emitted = Tokens::new();
+        for (start, found) in order.map(|i| parts[i].clone()) {
+            insert(&mut emitted, &chunk, &SpeechChunk { start_sample: at(1000 + start), end_sample: at(1050 + start) }, found);
+        }
+        assert_eq!(to_segment(emitted, &vocab, &chunk).unwrap().text, "three four", "{order:?}");
+    }
 }
 
 #[test]
