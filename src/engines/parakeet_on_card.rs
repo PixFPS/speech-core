@@ -9,6 +9,8 @@ use std::time::Duration;
 
 /// Frames of 10 ms. The last is a chunk of 30 seconds, the longest there is.
 const WIDTHS: [usize; 4] = [752, 1504, 2256, 3008];
+/// Fits the parts that are listened to again, when there is nothing longer.
+const SHORT: usize = 512;
 
 /// How many chunks one thread looks for words in at the same time. They share the range of the
 /// 8-bit model's numbers, so a word that is a close call can come out differently than on its own.
@@ -17,6 +19,8 @@ const TOGETHER: usize = 8;
 #[derive(Debug, PartialEq)]
 struct Batch {
     width: usize,
+    /// With empty ones, so that the card sees only one size for each width.
+    rows: usize,
     /// Which chunks.
     chunks: Vec<usize>,
 }
@@ -220,16 +224,23 @@ fn find_or_start(path: &Path, cfg: &TranscriptionConfig, may_start: bool, tracks
     Some(Ready(card))
 }
 
-/// `frames` is the length of every chunk. The longest come first.
-fn plan(frames: &[usize], longest_at_once: usize) -> Vec<Batch> {
+/// `frames` is the length of every chunk. The longest come first. `known` is a size (width, rows)
+/// that the card has had before.
+fn plan(frames: &[usize], longest_at_once: usize, mut known: (usize, usize)) -> Vec<Batch> {
     let mut order: Vec<usize> = (0..frames.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(frames[i]));
     let mut batches = Vec::new();
+    let only_short = frames.iter().all(|&n| n <= SHORT);
     let mut rest = &order[..];
     while let Some(&longest) = rest.first() {
-        let width = WIDTHS.into_iter().find(|w| *w >= frames[longest]).unwrap_or(frames[longest]);
-        let (batch, others) = rest.split_at((longest_at_once * WIDTHS[3] / width).clamp(1, rest.len()));
-        batches.push(Batch { width, chunks: batch.to_vec() });
+        let width = if only_short { SHORT } else { WIDTHS.into_iter().find(|w| *w >= frames[longest]).unwrap_or(frames[longest]) };
+        // The first batch of a size takes about twice as long. So the last few use the size before.
+        if rest.len() > known.1 || width > known.0 {
+            known = (width, (longest_at_once * WIDTHS[3] / width).max(1));
+        }
+        let (width, rows) = known;
+        let (batch, others) = rest.split_at(rows.min(rest.len()));
+        batches.push(Batch { width, rows, chunks: batch.to_vec() });
         rest = others;
     }
     batches
@@ -253,12 +264,45 @@ pub fn transcribe(
     cancel: &AtomicBool,
     on_progress: &mut impl FnMut(f32, &str),
 ) -> Result<Vec<AsrSegment>> {
+    let decoders = Mutex::new(Vec::new());
+    let mut heard = listen(audio, chunks, encoder, &decoders, model_dir, vocab, cancel, on_progress)?;
+    let (of, parts): (Vec<usize>, Vec<SpeechChunk>) = heard
+        .iter()
+        .enumerate()
+        .flat_map(|(n, (i, emitted))| unheard(audio, &chunks[*i], emitted).into_iter().map(move |part| (n, part)))
+        .unzip();
+    if std::env::var_os("SPEECH_TIMING").is_some() {
+        eprintln!("[TIMING] parakeet: {} parts with {:.0} s are listened to again", parts.len(), parts.iter().map(|p| p.end_secs() - p.start_secs()).sum::<f64>());
+    }
+    if !parts.is_empty() {
+        for (part, found) in listen(audio, &parts, encoder, &decoders, model_dir, vocab, cancel, &mut |_, _| {})? {
+            let (i, emitted) = &mut heard[of[part]];
+            insert(emitted, &chunks[*i], &parts[part], found);
+        }
+    }
+    Ok(heard.into_iter().filter_map(|(i, emitted)| to_segment(emitted, vocab, &chunks[i])).collect())
+}
+
+/// The tokens of each chunk that is long enough to hold a word, with the step they were heard at.
+/// `spare` keeps the open decoders for the next time.
+#[allow(clippy::too_many_arguments)]
+fn listen(
+    audio: &[f32],
+    chunks: &[SpeechChunk],
+    encoder: &Encoder,
+    spare: &Mutex<Vec<Session>>,
+    model_dir: &Path,
+    vocab: &[String],
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(f32, &str),
+) -> Result<Vec<(usize, Tokens)>> {
     let began = std::time::Instant::now();
     let samples = |i: usize| &audio[chunks[i].start_sample..chunks[i].end_sample.min(audio.len())];
     // Too short to hold a word.
     let used: Vec<usize> = (0..chunks.len()).filter(|&i| samples(i).len() >= TARGET_SAMPLE_RATE as usize / 8).collect();
     let frames: Vec<usize> = used.iter().map(|&i| mel_frames(samples(i).len())).collect();
-    let batches = plan(&frames, encoder.longest_at_once);
+    // The one it was started with.
+    let batches = plan(&frames, encoder.longest_at_once, (WIDTHS[3], encoder.longest_at_once));
     let (total, threads) = (used.len(), crate::compute::max_threads());
     let (next, done) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
     // Two tracks can be here at the same time.
@@ -276,10 +320,16 @@ pub fn transcribe(
             s.spawn(move || loop {
                 let n = next.fetch_add(1, Ordering::Relaxed);
                 let Some(batch) = batches.get(n) else { break };
-                let mut feats = Array3::zeros((batch.chunks.len(), 128, batch.width));
-                for (row, &i) in batch.chunks.iter().enumerate() {
-                    feats.slice_mut(ndarray::s![row, .., ..frames[i]]).assign(&compute_nemo_log_mel_128(samples(used[i])));
-                }
+                let mut feats = Array3::zeros((batch.rows, 128, batch.width));
+                // The card has nothing to do before the first one, so all make that together.
+                let each = if n == 0 { batch.chunks.len().div_ceil(makers) } else { batch.chunks.len() };
+                std::thread::scope(|s| {
+                    for (mut rows, chunks) in feats.axis_chunks_iter_mut(ndarray::Axis(0), each).zip(batch.chunks.chunks(each)) {
+                        s.spawn(move || for (mut row, &i) in rows.outer_iter_mut().zip(chunks) {
+                            row.slice_mut(ndarray::s![.., ..frames[i]]).assign(&compute_nemo_log_mel_128(samples(used[i])));
+                        });
+                    }
+                });
                 // Nobody takes it when the job was canceled or failed.
                 if cancel.load(Ordering::Relaxed) || made.send((n, feats)).is_err() {
                     break;
@@ -296,7 +346,9 @@ pub fn transcribe(
                 }
                 let batch = &batches[n];
                 let at = std::time::Instant::now();
-                let values = encoder.run(&feats, batch.chunks.iter().map(|&i| frames[i] as i64).collect())?;
+                let mut lengths = vec![batch.width as i64; batch.rows];
+                lengths.iter_mut().zip(&batch.chunks).for_each(|(length, &i)| *length = frames[i] as i64);
+                let values = encoder.run(&feats, lengths)?;
                 busy += at.elapsed();
                 let shape = values[0].try_extract_tensor::<f32>()?.0;
                 let (dim, width) = (shape[1] as usize, shape[2] as usize);
@@ -318,8 +370,12 @@ pub fn transcribe(
 
         let workers: Vec<_> = (0..decoders).map(|_| {
             let to_decode = to_decode.clone();
-            s.spawn(move || -> Result<Vec<(usize, AsrSegment)>> {
-                let mut decoder = create_ort_session(&model_dir.join("decoder_joint-model.int8.onnx"), 1, false)?;
+            s.spawn(move || -> Result<Vec<(usize, Tokens)>> {
+                let open = spare.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                let mut decoder = match open {
+                    Some(decoder) => decoder,
+                    None => create_ort_session(&model_dir.join("decoder_joint-model.int8.onnx"), 1, false)?,
+                };
                 let mut found = Vec::new();
                 loop {
                     let Ok((all, rows, which)) = to_decode.lock().unwrap_or_else(|e| e.into_inner()).recv() else { break };
@@ -331,11 +387,10 @@ pub fn transcribe(
                         out.iter_mut().enumerate().for_each(|(d, v)| *v = own[d * all.width + t]);
                     };
                     let emitted = decode_tdt(&mut decoder, &all.steps[rows], all.dim, frame, vocab.len(), cancel)?;
-                    for (emitted, &i) in emitted.into_iter().zip(which) {
-                        found.extend(to_segment(emitted, vocab, &chunks[used[i]]).map(|segment| (used[i], segment)));
-                    }
+                    found.extend(which.iter().map(|&i| used[i]).zip(emitted));
                     done.fetch_add(which.len(), Ordering::Relaxed);
                 }
+                spare.lock().unwrap_or_else(|e| e.into_inner()).push(decoder);
                 Ok(found)
             })
         }).collect();
@@ -362,7 +417,7 @@ pub fn transcribe(
         }
         let mut found: Vec<_> = results.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
         found.sort_by_key(|(i, _)| *i);
-        Ok(found.into_iter().map(|(_, segment)| segment).collect())
+        Ok(found)
     })
 }
 
@@ -370,17 +425,23 @@ pub fn transcribe(
 fn every_chunk_is_in_one_batch_it_fits_in() {
     let frames: Vec<usize> = (0..200).map(|i| (i * 7919) % 2990 + 12).collect();
     for at_once in [1, 2, 4] {
-        let batches = plan(&frames, at_once);
+        let batches = plan(&frames, at_once, (WIDTHS[3], at_once));
         let mut seen: Vec<_> = batches.iter().flat_map(|b| b.chunks.clone()).collect();
         seen.sort();
         assert_eq!(seen, (0..200).collect::<Vec<_>>());
         for b in &batches {
             assert!(b.chunks.iter().all(|&i| frames[i] <= b.width), "{b:?}");
-            assert!(b.chunks.len() * b.width <= at_once * WIDTHS[3], "{b:?}");
+            assert!(b.chunks.len() <= b.rows && b.rows * b.width <= at_once * WIDTHS[3], "{b:?}");
+            assert!(batches.iter().all(|other| other.width != b.width || other.rows == b.rows), "one size for each width");
         }
     }
-    assert_eq!(plan(&[3500], 8), [Batch { width: 3500, chunks: vec![0] }], "longer than any chunk should be");
-    assert!(plan(&[], 8).is_empty());
+    assert_eq!(plan(&[3500], 1, (3008, 1)), [Batch { width: 3500, rows: 1, chunks: vec![0] }], "longer than any chunk should be");
+    let short_last = [vec![2900; 8], vec![700; 3]].concat();
+    assert_eq!(plan(&short_last, 4, (3008, 4)).iter().map(|b| (b.width, b.rows, b.chunks.len())).collect::<Vec<_>>(), [(3008, 4, 4), (3008, 4, 4), (3008, 4, 3)]);
+    assert_eq!(plan(&[700; 5], 4, (3008, 4)), [Batch { width: 752, rows: 16, chunks: (0..5).collect() }]);
+    assert_eq!(plan(&[502; 30], 4, (3008, 4)).iter().map(|b| (b.width, b.rows, b.chunks.len())).collect::<Vec<_>>(), [(512, 23, 23), (512, 23, 7)]);
+    assert_eq!(plan(&[502; 4], 4, (3008, 4)), [Batch { width: 3008, rows: 4, chunks: (0..4).collect() }]);
+    assert!(plan(&[], 8, (3008, 8)).is_empty());
 }
 
 #[test]

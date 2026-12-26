@@ -233,7 +233,7 @@ const LOOK_BACK_SECS: usize = 5;
 
 /// The middle of the quietest tenth of a second in the last seconds before `limit`, where a word is
 /// least likely to be cut in two. Of equally quiet ones, the last.
-fn quietest(audio: &[f32], from: usize, limit: usize) -> usize {
+pub(crate) fn quietest(audio: &[f32], from: usize, limit: usize) -> usize {
     const FRAME: usize = TARGET_SAMPLE_RATE as usize / 50;
     const FRAMES: usize = 5;
     let from = from.max(limit.saturating_sub(LOOK_BACK_SECS * TARGET_SAMPLE_RATE as usize));

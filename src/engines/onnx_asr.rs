@@ -1,4 +1,4 @@
-use crate::audio::vad::{detect_speech_chunks, SpeechChunk};
+use crate::audio::vad::{detect_speech_chunks, quietest, SpeechChunk};
 use crate::audio::TARGET_SAMPLE_RATE;
 use crate::engines::whisper::estimate_word_timings;
 use crate::engines::{AsrSegment, TranscriptionConfig, TranscriptionOutput};
@@ -280,7 +280,7 @@ fn decode_tdt(
     frame: impl Fn(usize, usize, &mut [f32]),
     vocab_size: usize,
     cancel: &AtomicBool,
-) -> Result<Vec<Vec<(usize, i32)>>> {
+) -> Result<Vec<Tokens>> {
     const MAX_SYMBOLS_PER_STEP: usize = 10;
     const DURATIONS: usize = 5; // 0 to 4 steps
     const HIDDEN: usize = 640;
@@ -292,7 +292,7 @@ fn decode_tdt(
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(i, _)| i)
     };
-    let mut emitted: Vec<Vec<(usize, i32)>> = vec![Vec::new(); steps.len()];
+    let mut emitted: Vec<Tokens> = vec![Vec::new(); steps.len()];
     let zeros = || vec![0.0f32; 2 * HIDDEN];
     let mut active: Vec<Listening> = (0..steps.len())
         .filter(|&row| steps[row] > 0)
@@ -359,9 +359,53 @@ fn decode_tdt(
     Ok(emitted)
 }
 
+/// One step of the encoder, 80 ms.
+const STEP: usize = TARGET_SAMPLE_RATE as usize * 8 / 100;
+
+/// What was heard: tokens, each with the step it was heard at.
+type Tokens = Vec<(usize, i32)>;
+
+/// Where the model heard nothing for longer than most pauses in a chunk last. After another person
+/// takes over, its encoder sometimes finds no speech at all until the chunk ends, although it
+/// understands the same words on their own. These parts are to be listened to again, each of them
+/// so short that hardly any holds two people.
+fn unheard(audio: &[f32], chunk: &SpeechChunk, emitted: &[(usize, i32)]) -> Vec<SpeechChunk> {
+    const PAUSE: usize = 30; // 2.4 s
+    const LONGEST: usize = 5 * TARGET_SAMPLE_RATE as usize;
+    let mut parts = Vec::new();
+    let mut from = 0;
+    let end = chunk.end_sample.min(audio.len());
+    let steps = end.saturating_sub(chunk.start_sample) / STEP;
+    for next in emitted.iter().map(|&(step, _)| step).chain([steps]) {
+        if next > from + PAUSE {
+            let mut start_sample = chunk.start_sample + from * STEP;
+            let end = if next == steps { end } else { chunk.start_sample + next * STEP };
+            while start_sample < end {
+                let mut end_sample = end;
+                if end - start_sample > LONGEST {
+                    let cut = quietest(audio, start_sample + LONGEST / 2, start_sample + LONGEST);
+                    end_sample = start_sample + (cut - start_sample) / STEP * STEP;
+                }
+                parts.push(SpeechChunk { start_sample, end_sample });
+                start_sample = end_sample;
+            }
+        }
+        // As long as the end of a word is taken to last.
+        from = next + 2;
+    }
+    parts
+}
+
+/// Puts what was heard in a part of a chunk between the other words.
+fn insert(emitted: &mut Tokens, chunk: &SpeechChunk, part: &SpeechChunk, found: Tokens) {
+    let first = (part.start_sample - chunk.start_sample) / STEP;
+    let at = emitted.partition_point(|&(step, _)| step < first);
+    emitted.splice(at..at, found.into_iter().map(|(step, token)| (first + step, token)));
+}
+
 /// The words of one chunk, unless nothing was said.
-fn to_segment(emitted: Vec<(usize, i32)>, vocab: &[String], chunk: &SpeechChunk) -> Option<AsrSegment> {
-    const STEP_SECS: f64 = 0.08; // 8x subsampling * 10ms hop
+fn to_segment(emitted: Tokens, vocab: &[String], chunk: &SpeechChunk) -> Option<AsrSegment> {
+    const STEP_SECS: f64 = STEP as f64 / TARGET_SAMPLE_RATE as f64;
     let offset = chunk.start_secs();
     let mut words: Vec<WordTiming> = Vec::new();
     let mut full_text = String::new();
@@ -470,6 +514,21 @@ where
         let mut decoder_joint =
             create_ort_session(&model_dir.join("decoder_joint-model.int8.onnx"), 1, false)?;
         let mut local_segments = Vec::new();
+        let mut listen = |chunk: &SpeechChunk| -> Result<Tokens> {
+            let slice = &audio_16k[chunk.start_sample..chunk.end_sample.min(audio_16k.len())];
+            if slice.len() < TARGET_SAMPLE_RATE as usize / 8 {
+                return Ok(Vec::new());
+            }
+            let enc_out = encode(&mut encoder, compute_nemo_log_mel_128(slice))?;
+            let (enc_shape, enc_data) = enc_out[0].try_extract_tensor::<f32>()?;
+            let enc_dim = enc_shape[1] as usize;
+            let enc_width = enc_shape[2] as usize;
+            // Without what was heard in the padding.
+            let enc_len = enc_out[1].try_extract_tensor::<i64>()?.1.first().map_or(enc_width, |&n| (n as usize).min(enc_width));
+
+            let frame = |_, t: usize, out: &mut [f32]| out.iter_mut().enumerate().for_each(|(d, v)| *v = enc_data[d * enc_width + t]);
+            Ok(decode_tdt(&mut decoder_joint, &[enc_len], enc_dim, frame, vocab_size, &cancel)?.remove(0))
+        };
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -483,26 +542,11 @@ where
                 break;
             }
             let chunk = &chunks[idx];
-            let slice = &audio_16k[chunk.start_sample..chunk.end_sample.min(audio_16k.len())];
-            if slice.len() < TARGET_SAMPLE_RATE as usize / 8 {
-                done_count.fetch_add(1, Ordering::Relaxed);
-                continue;
+            let mut emitted = listen(chunk)?;
+            for part in unheard(audio_16k, chunk, &emitted) {
+                let found = listen(&part)?;
+                insert(&mut emitted, chunk, &part, found);
             }
-
-            let feats = compute_nemo_log_mel_128(slice); // (128, T)
-            if feats.ncols() < 4 {
-                done_count.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            let enc_out = encode(&mut encoder, feats)?;
-            let (enc_shape, enc_data) = enc_out[0].try_extract_tensor::<f32>()?;
-            let enc_dim = enc_shape[1] as usize;
-            let enc_width = enc_shape[2] as usize;
-            // Without what was heard in the padding.
-            let enc_len = enc_out[1].try_extract_tensor::<i64>()?.1.first().map_or(enc_width, |&n| (n as usize).min(enc_width));
-
-            let frame = |_, t: usize, out: &mut [f32]| out.iter_mut().enumerate().for_each(|(d, v)| *v = enc_data[d * enc_width + t]);
-            let emitted = decode_tdt(&mut decoder_joint, &[enc_len], enc_dim, frame, vocab_size, &cancel)?.remove(0);
             if let Some(segment) = to_segment(emitted, &vocab, chunk) {
                 local_segments.push((idx, segment));
             }
@@ -683,6 +727,47 @@ fn compute_nemo_log_mel_128(audio: &[f32]) -> Array2<f32> {
     out
 }
 
+
+#[test]
+fn only_long_silence_is_listened_to_again() {
+    let sr = TARGET_SAMPLE_RATE as usize;
+    let audio = vec![0.0; 60 * sr];
+    let chunk = SpeechChunk { start_sample: 10 * sr, end_sample: 34 * sr };
+    let parts = |steps: &[usize]| unheard(&audio, &chunk, &steps.iter().map(|&s| (s, 1)).collect::<Vec<_>>());
+    let every: Vec<usize> = (0..300).step_by(30).collect();
+    assert!(parts(&every).is_empty(), "short pauses");
+    // Nothing at all, nothing at the start, in the middle, or until the end.
+    for (heard, from, to) in [(0..0, 0, 300), (200..300, 0, 200), (0..100, 101, 300)] {
+        let found = parts(&heard.clone().collect::<Vec<_>>());
+        assert_eq!(found.first().unwrap().start_sample, chunk.start_sample + from * STEP, "{heard:?}");
+        assert_eq!(found.last().unwrap().end_sample, chunk.start_sample + to * STEP, "{heard:?}");
+        assert!(found.windows(2).all(|p| p[0].end_sample == p[1].start_sample), "{heard:?}");
+        assert!(found.iter().all(|p| p.end_sample > p.start_sample && p.end_sample - p.start_sample <= 5 * sr), "{heard:?}");
+        assert!(found.iter().all(|p| (p.start_sample - chunk.start_sample).is_multiple_of(STEP)), "{heard:?}");
+    }
+    let middle: Vec<usize> = (0..100).chain(150..300).collect();
+    assert_eq!(parts(&middle).iter().map(|p| (p.start_sample, p.end_sample)).collect::<Vec<_>>(), [(chunk.start_sample + 101 * STEP, chunk.start_sample + 150 * STEP)]);
+    // The recording ends before the chunk does.
+    let short = unheard(&audio[..12 * sr], &chunk, &[]);
+    assert!(short.is_empty(), "2 s are left");
+    assert_eq!(unheard(&audio[..13 * sr], &chunk, &[]).last().unwrap().end_sample, 13 * sr);
+}
+
+#[test]
+fn words_heard_later_come_in_their_place() {
+    let vocab = ["\u{2581}one", "\u{2581}two", "\u{2581}thr", "ee", "\u{2581}four"].map(String::from);
+    let at = |step: usize| step * STEP;
+    let chunk = SpeechChunk { start_sample: at(1000), end_sample: at(1300) };
+    let mut emitted = vec![(2, 0), (290, 4)];
+    // The later part first: the order must not matter.
+    for (start, found) in [(150, vec![(40, 2), (41, 3)]), (100, vec![(5, 1)]), (200, vec![])] {
+        insert(&mut emitted, &chunk, &SpeechChunk { start_sample: at(1000 + start), end_sample: at(1050 + start) }, found);
+    }
+    let said = to_segment(emitted, &vocab, &chunk).unwrap();
+    assert_eq!(said.text, "one two three four");
+    let starts: Vec<f64> = said.words.iter().map(|w| (w.start * 100.0).round() / 100.0).collect();
+    assert_eq!(starts, [80.16, 88.4, 95.2, 103.2]);
+}
 
 #[test]
 fn the_processor_uses_the_encoder_that_is_there() {
