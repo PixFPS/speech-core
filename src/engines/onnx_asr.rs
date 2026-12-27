@@ -472,26 +472,24 @@ impl Allowance {
     }
 }
 /// Puts what was heard in the parts of a chunk between the other words.
-fn put_together(mut emitted: Tokens, vocab: &[String], chunk: &SpeechChunk, mut parts: Vec<(Piece, Tokens)>) -> Tokens {
-    parts.retain(|(_, found)| !found.is_empty());
+fn put_together(emitted: Tokens, vocab: &[String], chunk: &SpeechChunk, mut parts: Vec<(Piece, Tokens)>) -> Tokens {
     parts.sort_by_key(|(part, _)| (part.before, part.sound.start_sample));
-    let is_changed = !parts.is_empty();
-    for (part, found) in parts {
+    // Each token with the number of the time it was heard.
+    let mut all: Vec<(usize, (usize, i32))> = emitted.into_iter().map(|token| (0, token)).collect();
+    for (n, (part, found)) in (1..).zip(parts) {
         let part = part.sound;
         let first = (part.start_sample - chunk.start_sample) / STEP;
         // The encoder can add a step at the end, which would be the first one of the next part and mix
         // up the words there.
         let last = ((part.end_sample - chunk.start_sample).div_ceil(STEP)).saturating_sub(1).max(first);
-        let at = emitted.partition_point(|&(step, _)| step < first);
+        let at = all.partition_point(|&(_, (step, _))| step < first);
         // The end of a word that began before the part does not belong to the last one.
         let words = found.iter().position(|&(_, token)| begins_word(vocab, token)).unwrap_or(found.len());
-        emitted.splice(at..at, found.into_iter().skip(words).map(|(step, token)| ((first + step).min(last), token)));
+        all.splice(at..at, found.into_iter().skip(words).map(|(step, token)| (n, ((first + step).min(last), token))));
     }
     // The full stop of the sentence before a part now comes after the one of the part.
-    let next: Vec<bool> = emitted.iter().skip(1).map(|&(_, token)| is_mark(vocab, token)).chain([false]).collect();
-    let mut next = next.into_iter();
-    emitted.retain(|&(_, token)| !(next.next() == Some(true) && is_changed && is_mark(vocab, token)));
-    emitted
+    let is_double = |i: usize| all.get(i + 1).is_some_and(|next| next.0 != all[i].0 && [all[i], *next].iter().all(|&(_, (_, token))| is_mark(vocab, token)));
+    (0..all.len()).filter(|&i| !is_double(i)).map(|i| all[i].1).collect()
 }
 
 /// Listens to a chunk, and again to the parts in which nothing was heard.
@@ -996,6 +994,9 @@ fn words_heard_later_come_in_their_place() {
         let parts = vec![(part(100, order[0]), vec![(5, 8), (9, 5)]), (part(150, order[1]), vec![])];
         assert_eq!(said(put_together(vec![(10, 0), (250, 5), (260, 4)], &vocab, &chunk, parts)).text, "one nineteen. four", "{order:?}");
     }
+    // Marks that were heard together stay together.
+    let dots = put_together(vec![(2, 0), (3, 5), (3, 5), (3, 5), (150, 4)], &vocab, &chunk, vec![(part(5, 1), vec![(5, 1)])]);
+    assert_eq!(said(dots).text, "one... two four");
     // What someone says twice stays, at both ends of a part.
     let twice = put_together(vec![(98, 0), (150, 4)], &vocab, &chunk, vec![(part(100, 1), vec![(1, 0), (9, 1), (47, 4)])]);
     assert_eq!(said(twice).text, "one one two four four");    let last = said(vec![(299, 0), (301, 1)]);
