@@ -539,6 +539,12 @@ fn to_segment(emitted: Tokens, vocab: &[String], chunk: &SpeechChunk) -> Option<
 /// longer. Measured with 10 threads: 1.25 s, and 7.4 ms for each second.
 const SHORT_JOB: usize = 150 * TARGET_SAMPLE_RATE as usize;
 
+/// An encoder on the processor for two threads. The first one that needs it opens it, or waits for it.
+struct SharedEncoder {
+    open: Option<Session>,
+    opening: Option<std::thread::JoinHandle<Result<Session>>>,
+}
+
 /// NVIDIA Parakeet TDT 0.6B v2 ONNX inference (NeMo 128-mel log-filterbank + FastConformer + TDT decoder).
 pub fn transcribe_parakeet<F>(
     audio_16k: &[f32],
@@ -563,6 +569,16 @@ where
     let is_long = audio_16k.len() > 600 * TARGET_SAMPLE_RATE as usize;
     let ahead = if prepared.is_none() && is_long { parakeet_on_card::get(&enc_path, cfg, true) } else { None };
     let small = parakeet_on_card::small_models(&enc_path);
+    // Cap FP16 CUDA sessions to 2 per track (~5.5 GB total across 2 tracks) so VRAM never spills.
+    let max_w = (crate::compute::max_threads() / 4).clamp(1, if use_fp16 { 2 } else { 4 });
+    // The processor can get ready meanwhile just as well.
+    let alone = is_long && prepared.is_none() && ahead.is_none() && crate::compute::expected_backend(&enc_path, cfg.use_gpu) == "CPU";
+    let mut opening: Vec<_> = (0..if alone { max_w } else { 0 })
+        .map(|_| {
+            let (path, threads) = (enc_path.clone(), (cfg.cpu_threads / max_w).max(1));
+            std::thread::spawn(move || Session::without_zero_sizes(&path, threads, false))
+        })
+        .collect();
     let (chunks, probs) = find_speech(audio_16k, 30.0, 450, 250, &small.vad);
     if cancel.load(Ordering::Relaxed) {
         return Err(anyhow!("Transcription canceled"));
@@ -603,8 +619,6 @@ where
         return Ok(TranscriptionOutput { segments, detected_language: Some("en".to_string()), model_label: model_name.to_string(), corrections: Vec::new() });
     }
     // Fan out independent VAD chunks across parallel workers (work-stealing).
-    // Cap FP16 CUDA sessions to 2 per track (~5.5 GB total across 2 tracks) so VRAM never spills.
-    let max_w = if use_fp16 { 2 } else { 4 };
     // A graphics card needs from a second up to a minute until it is ready, depending on what the
     // driver still has from last time. The processor begins right away and the card takes over.
     let late = card.as_ref().filter(|_| long && is_late);
@@ -612,7 +626,7 @@ where
     let n_workers = if on_card || late.is_some() {
         1
     } else if chunks.len() >= 2 {
-        (crate::compute::max_threads() / 4).clamp(1, max_w).min(chunks.len())
+        max_w.min(chunks.len())
     } else {
         1
     };
@@ -636,9 +650,9 @@ where
     let card_works = AtomicBool::new(false);
     // Two threads for each encoder, so that it does not wait while one of them looks for words. With a
     // card on its way that would only be more to finish.
-    let encoders: Vec<std::sync::Mutex<Option<Session>>> = (0..n_workers).map(|_| Default::default()).collect();
+    let encoders: Vec<_> = (0..n_workers).map(|_| std::sync::Mutex::new(SharedEncoder { open: None, opening: opening.pop() })).collect();
     let n_threads = if on_card || late.is_some() { n_workers } else { (2 * n_workers).min(chunks.len()) };
-    let work = |encoder: &std::sync::Mutex<Option<Session>>| -> Result<Vec<(usize, AsrSegment)>> {
+    let work = |encoder: &std::sync::Mutex<SharedEncoder>| -> Result<Vec<(usize, AsrSegment)>> {
         let mut decoder_joint =
             create_ort_session(&model_dir.join("decoder_joint-model.int8.onnx"), 1, false)?;
         let mut local_segments = Vec::new();
@@ -649,13 +663,15 @@ where
             }
             let feats = compute_nemo_log_mel_128(slice);
             let enc_out = {
-                let mut open = encoder.lock().unwrap_or_else(|e| e.into_inner());
-                let encoder = match &mut *open {
-                    Some(encoder) => encoder,
-                    closed if is_short => closed.insert(Session::soon_open(&enc_path, enc_threads)?),
-                    closed => closed.insert(Session::without_zero_sizes(&enc_path, enc_threads, false)?),
-                };
-                encode(encoder, feats)?
+                let mut encoder = encoder.lock().unwrap_or_else(|e| e.into_inner());
+                if encoder.open.is_none() {
+                    encoder.open = Some(match encoder.opening.take() {
+                        Some(opening) => opening.join().map_err(|_| anyhow!("Opening the encoder failed"))?,
+                        None if is_short => Session::soon_open(&enc_path, enc_threads),
+                        None => Session::without_zero_sizes(&enc_path, enc_threads, false),
+                    }?);
+                }
+                encode(encoder.open.as_mut().expect("opened above"), feats)?
             };
             let (enc_shape, enc_data) = enc_out[0].try_extract_tensor::<f32>()?;
             let enc_dim = enc_shape[1] as usize;
