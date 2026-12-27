@@ -35,7 +35,7 @@ pub use decode::{decode_audio_checked, decode_audio_to_16k_mono, decode_wav_to_1
 use decode::open_via_symphonia;
 #[cfg(test)]
 use decode::{decode_via_ffmpeg, decode_via_symphonia};
-pub use resample::resample_linear;
+pub use resample::resample;
 pub use wav::is_placeholder as is_placeholder_wav_size;
 use symphonia::core::codecs::audio::{AudioCodecParameters, CODEC_ID_NULL_AUDIO};
 use symphonia::core::formats::{FormatReader, Track};
@@ -450,7 +450,8 @@ fn any_wav_layout_decodes_at_the_right_length_and_level() {
         let peak = samples.iter().fold(0f32, |m, s| m.max(s.abs()));
         assert!(peak <= 1.0, "{ctx}: peak {peak}");
         if frames > 2000 {
-            assert!((0.4..=0.55).contains(&peak), "{ctx}: peak {peak}, expected about 0.5");
+            // Without what is too high for 16 kHz, the edges of a square wave overshoot.
+            assert!((0.4..=0.62).contains(&peak), "{ctx}: peak {peak}, expected about 0.5");
         }
         // Cut the file short anywhere: must return quickly, never more audio than the full file.
         let bytes = std::fs::read(&path).unwrap();
