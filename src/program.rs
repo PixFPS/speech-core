@@ -396,6 +396,24 @@ pub fn no_error_windows() {
     }
 }
 
+/// Ends this program at once. For the very end, when everything is saved: the usual end cleans up the
+/// libraries while other threads may still open a model in one of them, and that can crash.
+pub fn leave(code: i32) -> ! {
+    // Not for long: another thread may be stuck writing to a program that doesn't read any more.
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(io::Write::flush(&mut io::stdout()));
+    });
+    let _ = wait.recv_timeout(Duration::from_secs(1));
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: only this program ends.
+        unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    }
+    std::process::exit(code)
+}
+
 const X86: u16 = 0x14c;
 const X64: u16 = 0x8664;
 const ARM64: u16 = 0xaa64;
@@ -553,6 +571,41 @@ mod tests {
         let mode: u32 = said.split("mode ").nth(1).unwrap().split_whitespace().next().unwrap().parse().unwrap();
         assert_eq!(mode & (SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX), SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
         assert_ne!(unsafe { GetErrorMode() } & SEM_FAILCRITICALERRORS, 0);
+    }
+
+    /// Shown with random jobs in 8 threads: after the usual end, about every second program crashed.
+    #[test]
+    fn leaving_skips_the_clean_up_of_libraries() {
+        extern "C" fn cleaned_up() {
+            leave(9)
+        }
+        unsafe extern "C" {
+            fn atexit(then: extern "C" fn()) -> i32;
+        }
+        if let Some(how) = std::env::var_os("PROGRAM_CHILD") {
+            // SAFETY: the function fits, and nothing is unloaded before it runs.
+            assert_eq!(unsafe { atexit(cleaned_up) }, 0);
+            print!("the last word");
+            if how == "end as usual" {
+                return;
+            }
+            if how == "leave while a thread writes" {
+                std::thread::spawn(|| {
+                    let _out = std::io::stdout().lock();
+                    println!();
+                    std::thread::sleep(Duration::from_secs(60));
+                });
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            leave(7)
+        }
+        for (how, code) in [("end as usual", 9), ("leave", 7), ("leave while a thread writes", 7)] {
+            let mut cmd = command(&std::env::current_exe().unwrap(), "").unwrap();
+            cmd.args(["--exact", "program::tests::leaving_skips_the_clean_up_of_libraries", "--nocapture"]).env("PROGRAM_CHILD", how);
+            let ended = output(&mut cmd).unwrap();
+            assert_eq!(ended.status.code(), Some(code), "{how}");
+            assert!(String::from_utf8_lossy(&ended.stdout).contains("the last word"), "{how}");
+        }
     }
 
     /// This program again, doing what [`acts_as_a_helper`] is told.

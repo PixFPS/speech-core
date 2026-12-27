@@ -33,7 +33,7 @@ pub fn detect_speech_chunks(
 
 /// Models that are open and not in use. Opening one for each thread takes longer than it seems.
 #[derive(Default)]
-pub(crate) struct Spare(std::sync::Mutex<Vec<Session>>);
+pub(crate) struct Spare(pub(crate) std::sync::Mutex<Vec<Session>>);
 
 impl Spare {
     pub(crate) fn take(&self, open: impl FnOnce() -> anyhow::Result<Session>) -> anyhow::Result<Session> {
@@ -56,13 +56,25 @@ fn threads() -> usize {
 }
 
 /// Opens the model for all of them ahead of time.
-pub(crate) fn get_ready(spare: &Spare) {
+pub(crate) fn get_ready(spare: &Spare, wanted: impl Fn() -> bool) {
     let Some(model) = resolve_silero_vad() else { return };
-    for _ in 0..threads() {
-        match create_ort_session(&model, 1, false) {
-            Ok(session) => spare.put(session),
-            Err(_) => return, // Whoever needs it says why.
+    open_while(wanted, threads(), spare, || create_ort_session(&model, 1, false));
+}
+
+/// Opens up to `count` models, one after another, for as long as they are `wanted`.
+pub(crate) fn open_while(wanted: impl Fn() -> bool, count: usize, spare: &Spare, open: impl Fn() -> anyhow::Result<Session>) {
+    for _ in 0..count {
+        if !wanted() {
+            break;
         }
+        match open() {
+            Ok(session) => spare.put(session),
+            Err(_) => break, // Whoever needs it says why.
+        }
+    }
+    // The job can be over before the last one was put there.
+    if !wanted() {
+        spare.clear();
     }
 }
 

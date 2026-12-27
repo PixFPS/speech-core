@@ -330,20 +330,13 @@ fn find_or_start(path: &Path, cfg: &TranscriptionConfig, may_start: bool, tracks
     });
     *last = Arc::downgrade(&card);
     {
-        let (is_early, open, dir) = (tracks.is_some(), Arc::downgrade(&card.small), path.parent().unwrap_or(Path::new("")).to_path_buf());
+        let (is_early, of, small, dir) = (tracks.is_some(), Arc::downgrade(&card), card.small.clone(), path.parent().unwrap_or(Path::new("")).to_path_buf());
         std::thread::spawn(move || {
-            if let Some(open) = open.upgrade() {
-                // Otherwise somebody looks for speech already.
-                if is_early {
-                    crate::audio::vad::get_ready(&open.vad);
-                }
-                for _ in 0..decoder_threads() {
-                    match open_decoder(&dir) {
-                        Ok(decoder) => open.decoders.put(decoder),
-                        Err(_) => return, // Whoever needs it says why.
-                    }
-                }
+            // Otherwise somebody looks for speech already.
+            if is_early {
+                crate::audio::vad::get_ready(&small.vad, || needs_models(&of));
             }
+            open_while(|| needs_models(&of), decoder_threads(), &small.decoders, || open_decoder(&dir));
         });
     }
     Some(Ready(card))
@@ -386,6 +379,12 @@ fn plan(frames: &[usize], longest_at_once: usize, known: Option<(usize, usize)>)
         from += own.len();
     }
     batches
+}
+
+/// Not once its job is over. The program may even be about to end, and it can crash while a model is
+/// being opened.
+fn needs_models(card: &Weak<Card>) -> bool {
+    card.upgrade().is_some_and(|card| !matches!(*card.state(), State::Freed))
 }
 
 fn open_decoder(model_dir: &Path) -> Result<Session> {
@@ -913,6 +912,43 @@ fn the_last_track_frees_the_card() {
     assert!(is_free());
     ready.0.track_is_recognized();
     assert!(is_free(), "more than it was told");
+}
+
+#[cfg(windows)]
+#[test]
+fn no_more_small_models_are_opened_after_the_job() {
+    let spare = Spare::default();
+    let left = || spare.0.lock().unwrap().len();
+    // The job is over while the third one is being opened.
+    let start = || {
+        let (go, wait) = channel::<()>();
+        (Card::start(Path::new("small"), 1, move |_| { let _ = wait.recv(); None }), go)
+    };
+    let opens = |card: &Weak<Card>, over: &dyn Fn()| {
+        let opened = std::cell::Cell::new(0);
+        open_while(|| needs_models(card), 9, &spare, || {
+            opened.set(opened.get() + 1);
+            if opened.get() == 3 {
+                over();
+            }
+            crate::compute::warm_up::tiny()
+        });
+        opened.get()
+    };
+    let (card, _go) = start();
+    assert_eq!((opens(&Arc::downgrade(&card), &|| {}), left()), (9, 9));
+    spare.clear();
+    assert_eq!((opens(&Arc::downgrade(&card), &|| card.track_is_recognized()), left()), (3, 0), "the last track is done");
+    let (card, go) = start();
+    let weak = Arc::downgrade(&card);
+    let held = std::cell::RefCell::new(Some((card, go)));
+    let over = || {
+        held.take();
+        while weak.strong_count() > 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert_eq!((opens(&weak, &over), left()), (3, 0), "canceled");
 }
 
 #[test]

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 mod allow_zero;
 #[cfg(windows)]
-mod warm_up;
+pub(crate) mod warm_up;
 pub(crate) mod refusals;
 #[cfg(test)]
 mod found3;

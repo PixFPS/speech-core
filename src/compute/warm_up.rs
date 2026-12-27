@@ -111,6 +111,15 @@ fn text(field: u64, text: &str) -> Vec<u8> {
     part(field, text.as_bytes())
 }
 
+/// Any model that is open.
+#[cfg(test)]
+pub(crate) fn tiny() -> Result<Session> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("tiny.onnx");
+    std::fs::write(&path, model())?;
+    Session::new(&path, 1, false)
+}
+
 #[test]
 fn the_tiny_model_works() {
     assert_eq!(run(GpuBackend::Cpu).unwrap(), WIDTH * WIDTH / 4);

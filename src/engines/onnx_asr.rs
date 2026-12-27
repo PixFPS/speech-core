@@ -1,4 +1,4 @@
-use crate::audio::vad::{detect_speech_chunks, find_speech, quietest, Spare, SpeechChunk, SPEAKS, WINDOW};
+use crate::audio::vad::{detect_speech_chunks, find_speech, open_while, quietest, Spare, SpeechChunk, SPEAKS, WINDOW};
 use crate::audio::TARGET_SAMPLE_RATE;
 use crate::engines::whisper::estimate_word_timings;
 use crate::engines::{AsrSegment, TranscriptionConfig, TranscriptionOutput};
