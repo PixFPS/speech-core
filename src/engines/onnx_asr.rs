@@ -570,11 +570,26 @@ where
     // Cap FP16 CUDA sessions to 2 per track (~5.5 GB total across 2 tracks) so VRAM never spills.
     let max_w = (crate::compute::max_threads() / 4).clamp(1, if use_fp16 { 2 } else { 4 });
     // The processor can get ready meanwhile just as well.
-    let alone = is_long && prepared.is_none() && ahead.is_none() && crate::compute::expected_backend(&enc_path, cfg.use_gpu) == "CPU";
+    // Opening can't be stopped. So not for a job that is canceled already, nor while the encoders of
+    // one that ended early are still being opened: each takes gigabytes.
+    static OPENING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct Opened;
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            OPENING.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let may_open = !cancel.load(Ordering::Relaxed) && OPENING.load(Ordering::Relaxed) == 0;
+    let alone = may_open && is_long && prepared.is_none() && ahead.is_none() && crate::compute::expected_backend(&enc_path, cfg.use_gpu) == "CPU";
     let mut opening: Vec<_> = (0..if alone { max_w } else { 0 })
         .map(|_| {
             let (path, threads) = (enc_path.clone(), (cfg.cpu_threads / max_w).max(1));
-            std::thread::spawn(move || Session::without_zero_sizes(&path, threads, false))
+            OPENING.fetch_add(1, Ordering::Relaxed);
+            let opened = Opened;
+            std::thread::spawn(move || {
+                let _opened = opened;
+                Session::without_zero_sizes(&path, threads, false)
+            })
         })
         .collect();
     let (chunks, probs) = find_speech(audio_16k, 30.0, 450, 250, &small.vad);
