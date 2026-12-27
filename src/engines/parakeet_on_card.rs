@@ -391,6 +391,22 @@ fn plan(frames: &[usize], longest_at_once: usize, mut known: (usize, usize)) -> 
     batches
 }
 
+/// The same for parts that are listened to again. Every size is new to the card anyway, so each batch
+/// is only as wide as its longest part, and full.
+fn plan_parts(frames: &[usize], longest_at_once: usize) -> Vec<Batch> {
+    let mut order: Vec<usize> = (0..frames.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(frames[i]));
+    let mut batches = Vec::new();
+    let mut rest = &order[..];
+    while let Some(&longest) = rest.first() {
+        let width = frames[longest].next_multiple_of(32);
+        let (batch, others) = rest.split_at((longest_at_once * WIDTHS[3] / width).clamp(1, rest.len()));
+        batches.push(Batch { width, rows: batch.len(), chunks: batch.to_vec() });
+        rest = others;
+    }
+    batches
+}
+
 fn open_decoder(model_dir: &Path) -> Result<Session> {
     create_ort_session(&model_dir.join("decoder_joint-model.int8.onnx"), 1, false)
 }
@@ -506,56 +522,54 @@ impl Progress {
     }
 }
 
-/// Puts the parts that `found` brings into groups and makes their features, round after round. They
-/// always go together in the same way, whoever is done first. So the same recording gives the same
-/// words each time, and full groups don't have to wait.
-fn gather(audio: &[f32], (rows, width): (usize, usize), mut found: std::sync::mpsc::Receiver<(usize, Vec<Piece>)>, groups: SyncSender<Group>, progress: &Progress) {
+/// Puts the parts that `found` brings into groups and makes their features, round after round. It
+/// waits for all parts of a round: the card takes nearly as long for a few short ones as for many.
+fn gather(audio: &[f32], (longest_at_once, only_width): (usize, Option<usize>), mut found: std::sync::mpsc::Receiver<(usize, Vec<Piece>)>, groups: SyncSender<Group>, progress: &Progress) {
     let mut allowance = Allowance::default();
+    let makers = (crate::compute::max_threads() / 2).max(1);
     loop {
         let (again, next) = channel();
-        let (mut early, mut waiting) = (std::collections::BTreeMap::new(), Vec::<Piece>::new());
-        let (mut place, mut sent) = (0, 0);
-        loop {
-            let more = found.recv().ok();
-            let is_last = more.is_none();
-            early.extend(more);
-            while let Some(mut parts) = early.remove(&place) {
-                parts.retain(|part| allowance.allows(part));
-                progress.parts[0].fetch_add(parts.len(), Ordering::Relaxed);
-                waiting.extend(parts);
-                place += 1;
-            }
-            while waiting.len() >= rows || is_last && !waiting.is_empty() {
-                let pieces: Vec<Piece> = waiting.drain(..rows.min(waiting.len())).collect();
-                let mut feats = Array3::zeros((rows, 128, width));
-                let used = std::thread::scope(|s| {
-                    let threads: Vec<_> = feats.outer_iter_mut().zip(&pieces).map(|(mut row, piece)| s.spawn(move || {
-                        let own = compute_nemo_log_mel_128(&audio[piece.sound.start_sample..piece.sound.end_sample]);
-                        row.slice_mut(ndarray::s![.., ..own.ncols()]).assign(&own);
-                        own.ncols()
-                    })).collect();
-                    threads.into_iter().map(|t| t.join().unwrap()).collect()
-                });
-                // Nobody takes it when the job was canceled or failed.
-                if groups.send(Group { pieces, used, feats, place: sent, again: again.clone() }).is_err() {
-                    return;
-                }
-                sent += 1;
-            }
-            if is_last {
-                break;
-            }
-        }
-        if sent == 0 {
+        // By their place, whoever is done first. So the same recording gives the same words each time.
+        let all: std::collections::BTreeMap<usize, Vec<Piece>> = found.iter().collect();
+        let mut parts: Vec<Piece> = all.into_values().flatten().collect();
+        parts.retain(|part| allowance.allows(part));
+        if parts.is_empty() {
             return;
         }
+        progress.parts[0].fetch_add(parts.len(), Ordering::Relaxed);
+        let frames: Vec<usize> = parts.iter().map(|part| mel_frames(part.sound.end_sample - part.sound.start_sample)).collect();
+        let batches = match only_width {
+            Some(width) => (0..parts.len()).map(|i| Batch { width, rows: 1, chunks: vec![i] }).collect(),
+            None => plan_parts(&frames, longest_at_once),
+        };
         if std::env::var_os("SPEECH_TIMING").is_some() {
-            eprintln!("[TIMING] parakeet: {sent} batches with parts to listen to again");
+            eprintln!("[TIMING] parakeet: {} batches with parts to listen to again", batches.len());
         }
+        let mut place = 0;
+        for batch in batches {
+            let pieces: Vec<Piece> = batch.chunks.iter().map(|&i| parts[i]).collect();
+            let mut feats = Array3::zeros((batch.rows, 128, batch.width));
+            let each = pieces.len().div_ceil(makers);
+            std::thread::scope(|s| {
+                for (mut rows, pieces) in feats.axis_chunks_iter_mut(ndarray::Axis(0), each).zip(pieces.chunks(each)) {
+                    s.spawn(move || for (mut row, piece) in rows.outer_iter_mut().zip(pieces) {
+                        let own = compute_nemo_log_mel_128(&audio[piece.sound.start_sample..piece.sound.end_sample]);
+                        row.slice_mut(ndarray::s![.., ..own.ncols()]).assign(&own);
+                    });
+                }
+            });
+            let used = batch.chunks.iter().map(|&i| frames[i]).collect();
+            let first = place;
+            place += pieces.len().div_ceil(TOGETHER);
+            // Nobody takes it when the job was canceled or failed.
+            if groups.send(Group { pieces, used, feats, place: first, again: again.clone() }).is_err() {
+                return;
+            }
+        }
+        drop(again);
         found = next;
     }
 }
-
 /// The words of all chunks. `spare` holds open decoders, and
 /// `ahead` the features of some chunks, if they were made before.
 #[allow(clippy::too_many_arguments)]
@@ -592,7 +606,6 @@ fn listen_together<M: Models>(
         Some(width) => (0..frames.len()).map(|i| Batch { width, rows: 1, chunks: vec![i] }).collect(),
         None => plan(&frames, longest_at_once, (WIDTHS[3], longest_at_once)),
     };
-    let parts_size = only_width.map_or(PARTS, |width| (1, width));
     let (total, threads) = (used.len(), crate::compute::max_threads());
     let (next, progress) = (std::sync::atomic::AtomicUsize::new(0), Progress::default());
     // Two tracks can be here at the same time.
@@ -634,7 +647,7 @@ fn listen_together<M: Models>(
             });
         }
         drop(made);
-        s.spawn(move || gather(audio, parts_size, found, grouped, progress));
+        s.spawn(move || gather(audio, (longest_at_once, only_width), found, grouped, progress));
 
         let card = s.spawn(move || -> Result<()> {
             let (started, mut busy) = (std::time::Instant::now(), Duration::ZERO);
@@ -718,6 +731,14 @@ fn listen_together<M: Models>(
     })?;
     // First each chunk, then what was heard in its parts.
     heard.sort_by_key(|(piece, _)| (piece.chunk, piece.before));
+    if std::env::var_os("SPEECH_TIMING").is_some() {
+        for round in 0..=search.rounds {
+            let own: Vec<_> = heard.iter().filter(|(piece, _)| piece.before == round).collect();
+            let words = own.iter().map(|(_, found)| found.iter().filter(|&&(_, token)| begins_word(search.vocab, token)).count());
+            let secs: f64 = own.iter().map(|(piece, _)| piece.sound.end_secs() - piece.sound.start_secs()).sum();
+            eprintln!("[TIMING] parakeet: round {round}: {} pieces of {secs:.0}s, {} with words, {} words", own.len(), words.clone().filter(|&n| n > 0).count(), words.sum::<usize>());
+        }
+    }
     let mut heard = heard.into_iter().peekable();
     let mut segments = Vec::new();
     while let Some((whole, emitted)) = heard.next() {

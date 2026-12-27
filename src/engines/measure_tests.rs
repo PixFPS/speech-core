@@ -37,7 +37,13 @@ fn time_and_findings_of_a_model() {
             std::thread::sleep(std::time::Duration::from_secs(4));
         }
         let (started, stop) = (if whole_job { began } else { Instant::now() }, Arc::new(AtomicBool::new(false)));
-        let said = |out: TranscriptionOutput| out.segments.iter().map(|s| s.text.trim()).collect::<Vec<_>>().join(" ");
+        let said = |out: TranscriptionOutput| {
+            // With MEASURE_TIMES, when each word was heard.
+            if std::env::var_os("MEASURE_TIMES").is_some() {
+                println!("TIMES {}", out.segments.iter().flat_map(|s| &s.words).map(|w| format!("{:.2} {}", w.start, w.text)).collect::<Vec<_>>().join("|"));
+            }
+            out.segments.iter().map(|s| s.text.trim()).collect::<Vec<_>>().join(" ")
+        };
         let found = if model == Path::new("voices") {
             let mut found = Vec::new();
             for count in [0, 2] {
