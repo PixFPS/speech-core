@@ -46,14 +46,17 @@ impl Resampler {
 
     /// Adds mono input and appends the output that is ready.
     pub fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        // Damaged files have samples that are no number or far too big, and one would spoil all around it.
+        let input = input.iter().map(|s| if s.abs() < 1e6 { *s } else { 0.0 });
         if self.step.0 == self.step.1 {
-            out.extend_from_slice(input);
+            out.extend(input);
             return;
         }
         if self.dropped == 0 && self.recent.is_empty() {
-            self.recent.resize(input.first().map_or(0, |_| self.half - 1), input.first().copied().unwrap_or(0.0));
+            let first = input.clone().next();
+            self.recent.resize(first.map_or(0, |_| self.half - 1), first.unwrap_or(0.0));
         }
-        self.recent.extend_from_slice(input);
+        self.recent.extend(input);
         self.make(u64::MAX, out);
         let unused = self.at.min(self.recent.len());
         // Moving the rest to the front costs more than it saves after every small packet.
@@ -173,6 +176,19 @@ fn a_tone_keeps_its_place_and_one_too_high_is_kept_out() {
             let loudest = resample(&tone(hz, rate), rate, 16_000)[100..15_900].iter().fold(0.0f32, |m, s| m.max(s.abs()));
             assert!(loudest < 0.01, "{hz} Hz at {rate} Hz: {loudest}");
         }
+    }
+}
+
+#[test]
+fn a_damaged_sample_spoils_nothing_around_it() {
+    for rate in [8_000, 16_000, 44_100, 48_000] {
+        let mut input = vec![0.25f32; 9_000];
+        for (i, bad) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN].into_iter().enumerate() {
+            input[i * 2_000] = bad;
+        }
+        let out = resample(&input, rate, 16_000);
+        assert!(out.iter().all(|s| s.abs() < 1.0), "{rate} Hz");
+        assert!(out.iter().filter(|s| (**s - 0.25).abs() > 0.01).count() < 200, "{rate} Hz");
     }
 }
 

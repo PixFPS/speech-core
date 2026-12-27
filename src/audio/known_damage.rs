@@ -323,8 +323,8 @@ ima.wav noise 0.6+0.1 | with FFmpeg | 0 wrong, 4 missing, with a warning
 ima.wav noise 0.6+0.1 | without | 0 wrong, 4 missing, with a warning
 ima.wav noise 0.9+0.05 | with FFmpeg | 0 wrong, 2 missing, without a warning
 ima.wav noise 0.9+0.05 | without | 0 wrong, 2 missing, without a warning
-ima.wav removed 0.3+0.02 | with FFmpeg | 10 wrong, 16 missing, with a warning
-ima.wav removed 0.3+0.02 | without | 10 wrong, 16 missing, with a warning
+ima.wav removed 0.3+0.02 | with FFmpeg | 11 wrong, 15 missing, with a warning
+ima.wav removed 0.3+0.02 | without | 11 wrong, 15 missing, with a warning
 ima.wav removed 0.6+0.1 | with FFmpeg | 3 wrong, 11 missing, with a warning
 ima.wav removed 0.6+0.1 | without | 3 wrong, 11 missing, with a warning
 ima.wav removed 0.9+0.05 | with FFmpeg | 0 wrong, 2 missing, with a warning
