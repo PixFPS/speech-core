@@ -241,8 +241,9 @@ pub struct Ready(Arc<Card>);
 /// Whatever comes next in a job, such as separating voices, gets the memory after the last track.
 /// Only for tracks: the live preview and single voices may use the card too, and don't count.
 pub fn track_is_recognized() {
-    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
-    if let Some(card) = last {
+    // Until it is freed, or a job that begins right now would take one that is not there any more.
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(card) = last.upgrade() {
         card.track_is_recognized();
     }
 }
