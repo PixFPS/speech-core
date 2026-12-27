@@ -81,6 +81,14 @@ impl DiarizeCache {
     }
 }
 
+/// Starts to open the model that finds the voices, if that is one for the graphics card. Call it
+/// before reading the audio, right after [`crate::engines::prepare`] and only if that returned
+/// something, and keep what it returns until the tracks are done. `num_speakers` is as in
+/// [`diarize_audio`]. Whatever goes wrong here, [`diarize_audio`] opens the model itself.
+pub fn prepare(num_speakers: usize, threads: usize, gpu: bool) -> Option<nemotron::Ready> {
+    (gpu && num_speakers == 0).then(|| nemotron::prepare(threads)).flatten()
+}
+
 /// Runs Pyannote Segmentation 3.0 + WeSpeaker ResNet34-LM in pure Rust via ONNX Runtime.
 /// Returns both the clustered speaker spans and a reusable `DiarizeCache` for instant re-clustering!
 pub fn diarize_audio<F>(

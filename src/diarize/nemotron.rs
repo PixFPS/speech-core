@@ -472,6 +472,71 @@ fn windows_come_in_any_order() {
     assert!(windows.take(LOG_MEL_WINDOW_FRAMES * 4, LOG_MEL_WINDOW_FRAMES * 4 + 1).is_err(), "no more will come");
 }
 
+/// The model that a job opened before it had read the audio, until a track takes it.
+static AHEAD: std::sync::Mutex<Option<Opening>> = std::sync::Mutex::new(None);
+
+struct Opening {
+    job: usize,
+    path: PathBuf,
+    session: std::thread::JoinHandle<Result<Session>>,
+}
+
+/// Closes the model that was opened ahead, if no track has taken it.
+pub struct Ready(usize);
+
+impl Drop for Ready {
+    fn drop(&mut self) {
+        let mut ahead = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+        // Opening can't be stopped, but then nobody keeps it.
+        drop(ahead.take_if(|opening| opening.job == self.0));
+    }
+}
+
+/// See [`crate::diarize::prepare`].
+pub(super) fn prepare(threads: usize) -> Option<Ready> {
+    let path = resolve_nemotron_dir()?.join("model.onnx");
+    if crate::compute::expected_backend(&path, true) != "CUDA" {
+        return None;
+    }
+    open_ahead(path, move |path| Session::on_nvidia(path, threads, true))
+}
+
+/// Not while another one waits for its track: that job has the card, and each takes a gigabyte.
+fn open_ahead(path: PathBuf, open: impl FnOnce(&Path) -> Result<Session> + Send + 'static) -> Option<Ready> {
+    static JOBS: AtomicUsize = AtomicUsize::new(0);
+    let mut ahead = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+    if ahead.is_some() {
+        return None;
+    }
+    let (job, of) = (JOBS.fetch_add(1, Ordering::Relaxed), path.clone());
+    *ahead = Some(Opening { job, path, session: std::thread::spawn(move || open(&of)) });
+    Some(Ready(job))
+}
+
+/// The one that was opened ahead, if there is one and it worked.
+fn opened_ahead(path: &Path) -> Option<Session> {
+    let opening = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).take_if(|opening| opening.path == path)?;
+    opening.session.join().ok()?.inspect_err(|e| tracing::warn!("The voices' model did not open ahead: {e:#}")).ok()
+}
+
+#[test]
+fn a_model_opened_ahead_is_taken_once_or_closed() {
+    let path = |name: &str| PathBuf::from(name);
+    let fails = |_: &Path| -> Result<Session> { Err(anyhow!("on purpose")) };
+    let is_there = || AHEAD.lock().unwrap().is_some();
+    let ready = open_ahead(path("a"), fails).unwrap();
+    assert!(open_ahead(path("a"), fails).is_none(), "one at a time");
+    assert!(opened_ahead(Path::new("b")).is_none() && is_there(), "another model");
+    assert!(opened_ahead(Path::new("a")).is_none() && !is_there(), "the caller opens it itself");
+    let next = open_ahead(path("a"), fails).unwrap();
+    drop(ready);
+    assert!(is_there(), "it belongs to the next job");
+    drop(next);
+    assert!(!is_there(), "nobody took it");
+    let _panics = open_ahead(path("a"), |_| panic!("on purpose")).unwrap();
+    assert!(opened_ahead(Path::new("a")).is_none());
+}
+
 /// Runs NVIDIA Nemotron 3 Diarization (fp32 ONNX) on 16 kHz mono audio.
 pub fn diarize_nemotron<F>(
     audio_16k: &[f32],
@@ -543,7 +608,11 @@ where
     let num_speakers = constants.num_speakers;
 
     let mut find = |mut mel: Windows| -> Result<Vec<f32>> {
-        let mut model = Session::on_nvidia(&model_dir.join("model.onnx"), threads, gpu)?;
+        let path = model_dir.join("model.onnx");
+        let mut model = match gpu.then(|| opened_ahead(&path)).flatten() {
+            Some(model) => model,
+            None => Session::on_nvidia(&path, threads, gpu)?,
+        };
         let mut cache = SpeakerCache::new(&constants);
         let mut all_probs = Vec::with_capacity(num_mel_frames * num_speakers);
         let total_chunks = num_embeds.div_ceil(constants.chunk_length).max(1);
