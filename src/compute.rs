@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 mod allow_zero;
+#[cfg(windows)]
+mod warm_up;
 pub(crate) mod refusals;
 #[cfg(test)]
 mod found3;
@@ -117,7 +119,7 @@ enum GpuBackend {
 
 impl Session {
     #[cfg(windows)]
-    fn open_with(path: &Path, threads: usize, backend: GpuBackend, needs: Needs) -> Result<OrtSession> {
+    fn builder(threads: usize, backend: GpuBackend, needs: Needs) -> Result<ort::session::builder::SessionBuilder> {
         #[cfg(test)]
         anyhow::ensure!(matches!(backend, GpuBackend::Cpu) || !NO_GPU.load(std::sync::atomic::Ordering::Relaxed), "No GPU");
         let builder = OrtSession::builder(environment()?)?
@@ -125,7 +127,7 @@ impl Session {
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .with_intra_op_spinning(false)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let mut builder = match backend {
+        Ok(match backend {
             GpuBackend::Cuda => {
                 use ort::ep::CUDA;
                 // By default it tries every way to run a convolution, again for each new size of input.
@@ -159,7 +161,12 @@ impl Session {
                 .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
                 .map_err(|e| anyhow::anyhow!("{e}"))?,
             GpuBackend::Cpu => builder,
-        };
+        })
+    }
+
+    #[cfg(windows)]
+    fn open_with(path: &Path, threads: usize, backend: GpuBackend, needs: Needs) -> Result<OrtSession> {
+        let mut builder = Self::builder(threads, backend, needs)?;
         if backend == GpuBackend::DirectMl && needs == Needs::NoZeroSizes {
             return allow_zero::with_flag_off(path, |model| Ok(builder.commit_from_memory(model)?))
                 .with_context(|| format!("Loading {}", path.display()));
@@ -241,6 +248,8 @@ impl Session {
     #[cfg(windows)]
     pub fn on_cuda(path: &Path, threads: usize) -> Result<Self> {
         let threads = threads.clamp(1, max_threads());
+        // On a thread of its own, and nobody waits for it.
+        std::thread::spawn(warm_up::warm_up_cuda);
         let inner = Self::open_with(path, threads, GpuBackend::Cuda, Needs::NoZeroSizes)?;
         record_backend(path, "CUDA");
         Ok(Self { inner, path: path.into(), threads, needs: Needs::NoZeroSizes, proved: false, gpu: true, only_card: false, backend: "CUDA" })
