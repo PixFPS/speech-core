@@ -634,8 +634,11 @@ where
         ready_encoder(&enc_path, cfg.cpu_threads, audio_16k[longest.start_sample..longest.end_sample.min(audio_16k.len())].to_vec())
     });
     let card_works = AtomicBool::new(false);
-    let work = || -> Result<Vec<(usize, AsrSegment)>> {
-        let mut encoder = if is_short { Session::soon_open(&enc_path, enc_threads) } else { Session::without_zero_sizes(&enc_path, enc_threads, false) }?;
+    // Two threads for each encoder, so that it does not wait while one of them looks for words. With a
+    // card on its way that would only be more to finish.
+    let encoders: Vec<std::sync::Mutex<Option<Session>>> = (0..n_workers).map(|_| Default::default()).collect();
+    let n_threads = if on_card || late.is_some() { n_workers } else { (2 * n_workers).min(chunks.len()) };
+    let work = |encoder: &std::sync::Mutex<Option<Session>>| -> Result<Vec<(usize, AsrSegment)>> {
         let mut decoder_joint =
             create_ort_session(&model_dir.join("decoder_joint-model.int8.onnx"), 1, false)?;
         let mut local_segments = Vec::new();
@@ -644,7 +647,16 @@ where
             if slice.len() < SHORTEST {
                 return Ok(Vec::new());
             }
-            let enc_out = encode(&mut encoder, compute_nemo_log_mel_128(slice))?;
+            let feats = compute_nemo_log_mel_128(slice);
+            let enc_out = {
+                let mut open = encoder.lock().unwrap_or_else(|e| e.into_inner());
+                let encoder = match &mut *open {
+                    Some(encoder) => encoder,
+                    closed if is_short => closed.insert(Session::soon_open(&enc_path, enc_threads)?),
+                    closed => closed.insert(Session::without_zero_sizes(&enc_path, enc_threads, false)?),
+                };
+                encode(encoder, feats)?
+            };
             let (enc_shape, enc_data) = enc_out[0].try_extract_tensor::<f32>()?;
             let enc_dim = enc_shape[1] as usize;
             let enc_width = enc_shape[2] as usize;
@@ -678,12 +690,12 @@ where
     };
     let (working, all_ended) = std::sync::mpsc::channel::<()>();
     let worker_results: Vec<Result<Vec<(usize, AsrSegment)>>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(n_workers + 1);
-        for _ in 0..n_workers {
-            let (working, work) = (working.clone(), &work);
+        let mut handles = Vec::with_capacity(n_threads + 1);
+        for n in 0..n_threads {
+            let (working, work, encoder) = (working.clone(), &work, &encoders[n % n_workers]);
             handles.push(s.spawn(move || {
                 let _working = working;
-                work()
+                work(encoder)
             }));
         }
         // The card, and whether it may still come.
