@@ -130,9 +130,10 @@ pub fn nemo_log_mel(audio: &[f32], threads: usize) -> Array2<f32> {
     // Each band gets a mean of 0 and a deviation of 1.
     if frames > 1 {
         for mut band in out.outer_iter_mut() {
-            let mean = band.sum() / frames as f32;
-            let deviation = (band.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / (frames - 1) as f32).sqrt() + 1e-5;
-            band.mapv_inplace(|v| (v - mean) / deviation);
+            // In 64 bits. In a band that is always the same, the smallest error would count as sound.
+            let mean = band.iter().map(|&v| v as f64).sum::<f64>() / frames as f64;
+            let deviation = (band.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / (frames - 1) as f64).sqrt() + 1e-5;
+            band.mapv_inplace(|v| ((v as f64 - mean) / deviation) as f32);
         }
     }
     out
@@ -145,6 +146,14 @@ fn nemo_features_are_the_same_on_any_number_of_threads() {
         let one = nemo_log_mel(&audio[..samples], 1);
         assert_eq!(one.ncols(), nemo_frames(samples));
         assert!([2, 5, 500].iter().all(|&n| nemo_log_mel(&audio[..samples], n) == one), "{samples}");
+    }
+}
+
+#[test]
+fn silence_has_no_nemo_features() {
+    for samples in [2_000, 63_900, 480_000] {
+        let most = nemo_log_mel(&vec![0.0; samples], 1).iter().fold(0.0f32, |most, v| most.max(v.abs()));
+        assert!(most < 1e-6, "{samples}: {most}");
     }
 }
 
