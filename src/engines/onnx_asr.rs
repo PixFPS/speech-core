@@ -3,15 +3,13 @@ use crate::audio::TARGET_SAMPLE_RATE;
 use crate::engines::whisper::estimate_word_timings;
 use crate::engines::{AsrSegment, TranscriptionConfig, TranscriptionOutput};
 use crate::models::create_ort_session;
-use crate::features::build_mel_filterbank;
+use crate::features::{nemo_frames, nemo_log_mel};
 use crate::types::WordTiming;
 use anyhow::{anyhow, Result};
 use ndarray::{Array1, Array2, Array3, ArrayD, IxDyn};
 use crate::compute::Session;
 use ort::value::TensorRef;
-use rustfft::{num_complex::Complex, FftPlanner};
 use std::collections::HashMap;
-use std::f32::consts::PI;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -244,7 +242,7 @@ fn ready_encoder(path: &Path, threads: usize, sample: Vec<f32>) -> std::sync::Mu
     std::thread::spawn(move || {
         let ready = Session::without_zero_sizes(&path, threads, true).and_then(|mut encoder| {
             // The first run takes as long as opening it.
-            encode(&mut encoder, compute_nemo_log_mel_128(&sample))?;
+            encode(&mut encoder, nemo_log_mel(&sample, 1))?;
             Ok(encoder)
         });
         match ready {
@@ -661,7 +659,7 @@ where
             if slice.len() < SHORTEST {
                 return Ok(Vec::new());
             }
-            let feats = compute_nemo_log_mel_128(slice);
+            let feats = nemo_log_mel(slice, 1);
             let enc_out = {
                 let mut encoder = encoder.lock().unwrap_or_else(|e| e.into_inner());
                 if encoder.open.is_none() {
@@ -792,130 +790,6 @@ fn load_vocab_txt(path: &Path) -> Result<Vec<String>> {
     }
     entries.sort_by_key(|(i, _)| *i);
     Ok(entries.into_iter().map(|(_, t)| t).collect())
-}
-
-/// How many frames `compute_nemo_log_mel_128` makes of that many samples.
-fn mel_frames(samples: usize) -> usize {
-    (samples + 512 - 400) / 160 + 1
-}
-
-/// Computes NeMo-compatible 128-bin log-mel spectrogram with per-feature normalization, shape (128, T).
-fn compute_nemo_log_mel_128(audio: &[f32]) -> Array2<f32> {
-    log_mel_on_threads(audio, 1)
-}
-
-/// The same on several threads.
-fn log_mel_on_threads(audio: &[f32], threads: usize) -> Array2<f32> {
-    let sr = TARGET_SAMPLE_RATE as f32;
-    let n_fft = 512usize;
-    let win_len = 400usize; // 25ms
-    let hop_len = 160usize; // 10ms
-    let n_mels = 128usize;
-
-    // Pre-emphasis 0.97
-    let mut pre = Vec::with_capacity(audio.len());
-    for i in 0..audio.len() {
-        let v = if i == 0 {
-            audio[0]
-        } else {
-            audio[i] - 0.97 * audio[i - 1]
-        };
-        pre.push(v);
-    }
-
-    // Hann window
-    let window: Vec<f32> = (0..win_len)
-        .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / win_len as f32).cos())
-        .collect();
-
-    let mel_fb = build_mel_filterbank(n_mels, n_fft, sr, 0.0, sr * 0.5);
-    // Each filter only covers a few bins. Adding the zeros of the others changes nothing.
-    let covered: Vec<_> = mel_fb.iter().map(|row| {
-        let start = row.iter().position(|&v| v > 0.0).unwrap_or(0);
-        start..row.iter().rposition(|&v| v > 0.0).map_or(start, |i| i + 1)
-    }).collect();
-    let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(n_fft);
-
-    let pad = n_fft / 2;
-    let n_frames = mel_frames(pre.len());
-
-    let mut out = Array2::<f32>::zeros((n_mels, n_frames));
-    let n_bins = n_fft / 2 + 1;
-
-    let some_frames = |first: usize, mut out: ndarray::ArrayViewMut2<f32>| {
-        let mut buf = vec![Complex::new(0.0f32, 0.0f32); n_fft];
-        for i in 0..out.ncols() {
-            let start = (first + i) * hop_len;
-            for c in buf.iter_mut() {
-                *c = Complex::new(0.0, 0.0);
-            }
-            for j in 0..win_len {
-                let idx = start + j;
-                let sample = if idx >= pad && idx - pad < pre.len() {
-                    pre[idx - pad]
-                } else {
-                    0.0
-                };
-                buf[j] = Complex::new(sample * window[j], 0.0);
-            }
-            fft.process(&mut buf);
-
-            let mut power = vec![0.0f32; n_bins];
-            for k in 0..n_bins {
-                power[k] = buf[k].norm_sqr();
-            }
-            for m in 0..n_mels {
-                let mut sum = 0.0f32;
-                let row = &mel_fb[m];
-                for k in covered[m].clone() {
-                    sum += row[k] * power[k];
-                }
-                out[(m, i)] = (sum + 1e-5).ln();
-            }
-        }
-    };
-    if threads <= 1 {
-        some_frames(0, out.view_mut());
-    } else {
-        let each = n_frames.div_ceil(threads);
-        std::thread::scope(|s| {
-            for (n, part) in out.axis_chunks_iter_mut(ndarray::Axis(1), each).enumerate() {
-                let some_frames = &some_frames;
-                s.spawn(move || some_frames(n * each, part));
-            }
-        });
-    }
-
-    // Per-feature mean/std normalization (NeMo standard)
-    if n_frames > 1 {
-        for m in 0..n_mels {
-            let mean: f32 = (0..n_frames).map(|t| out[(m, t)]).sum::<f32>() / n_frames as f32;
-            let var: f32 = (0..n_frames)
-                .map(|t| {
-                    let d = out[(m, t)] - mean;
-                    d * d
-                })
-                .sum::<f32>()
-                / (n_frames - 1) as f32;
-            let inv_std = 1.0 / (var.sqrt() + 1e-5);
-            for t in 0..n_frames {
-                out[(m, t)] = (out[(m, t)] - mean) * inv_std;
-            }
-        }
-    }
-    out
-}
-
-
-#[test]
-fn features_are_the_same_on_any_number_of_threads() {
-    let audio: Vec<f32> = (0..50_000).map(|i| (i as f32 * 0.03).sin() * (i as f32 * 0.0007).cos()).collect();
-    for samples in [0, 100, 16_000, 50_000] {
-        let one = compute_nemo_log_mel_128(&audio[..samples]);
-        assert_eq!(one.ncols(), mel_frames(samples));
-        assert!([2, 5, 500].iter().all(|&n| log_mel_on_threads(&audio[..samples], n) == one), "{samples}");
-    }
 }
 
 #[cfg(test)]

@@ -258,12 +258,12 @@ impl Ready {
         }
         let samples = |i: usize| &audio[chunks[i].start_sample..chunks[i].end_sample.min(audio.len())];
         let mut order: Vec<usize> = (0..chunks.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(mel_frames(samples(i).len())));
+        order.sort_by_key(|&i| std::cmp::Reverse(nemo_frames(samples(i).len())));
         order.truncate(AHEAD);
         let mut found = HashMap::new();
         for some in order.chunks(AHEAD / 2) {
             let made: Vec<_> = std::thread::scope(|s| {
-                let threads: Vec<_> = some.iter().map(|&i| s.spawn(move || compute_nemo_log_mel_128(samples(i)))).collect();
+                let threads: Vec<_> = some.iter().map(|&i| s.spawn(move || nemo_log_mel(samples(i), 1))).collect();
                 threads.into_iter().map(|t| t.join().unwrap()).collect()
             });
             if found.is_empty() {
@@ -517,7 +517,7 @@ fn gather(audio: &[f32], (longest_at_once, only_width): (usize, Option<usize>), 
             return;
         }
         progress.parts[0].fetch_add(parts.len(), Ordering::Relaxed);
-        let frames: Vec<usize> = parts.iter().map(|part| mel_frames(part.sound.end_sample - part.sound.start_sample)).collect();
+        let frames: Vec<usize> = parts.iter().map(|part| nemo_frames(part.sound.end_sample - part.sound.start_sample)).collect();
         let batches = match only_width {
             Some(width) => (0..parts.len()).map(|i| Batch { width, rows: 1, chunks: vec![i] }).collect(),
             None => plan(&frames, longest_at_once, None),
@@ -533,7 +533,7 @@ fn gather(audio: &[f32], (longest_at_once, only_width): (usize, Option<usize>), 
             std::thread::scope(|s| {
                 for (mut rows, pieces) in feats.axis_chunks_iter_mut(ndarray::Axis(0), each).zip(pieces.chunks(each)) {
                     s.spawn(move || for (mut row, piece) in rows.outer_iter_mut().zip(pieces) {
-                        let own = compute_nemo_log_mel_128(&audio[piece.sound.start_sample..piece.sound.end_sample]);
+                        let own = nemo_log_mel(&audio[piece.sound.start_sample..piece.sound.end_sample], 1);
                         row.slice_mut(ndarray::s![.., ..own.ncols()]).assign(&own);
                     });
                 }
@@ -580,7 +580,7 @@ fn listen_together<M: Models>(
     let audio = search.audio;
     let samples = |sound: &SpeechChunk| &audio[sound.start_sample..sound.end_sample.min(audio.len())];
     let used: Vec<usize> = (0..chunks.len()).filter(|&i| samples(&chunks[i]).len() >= SHORTEST).collect();
-    let frames: Vec<usize> = used.iter().map(|&i| mel_frames(samples(&chunks[i]).len())).collect();
+    let frames: Vec<usize> = used.iter().map(|&i| nemo_frames(samples(&chunks[i]).len())).collect();
     // The one it was started with.
     let batches = match only_width {
         Some(width) => (0..frames.len()).map(|i| Batch { width, rows: 1, chunks: vec![i] }).collect(),
@@ -615,7 +615,7 @@ fn listen_together<M: Models>(
                             let mut row = row.slice_mut(ndarray::s![.., ..frames[i]]);
                             match ahead.get(&used[i]) {
                                 Some(feats) => row.assign(feats),
-                                None => row.assign(&log_mel_on_threads(samples(&chunks[used[i]]), threads)),
+                                None => row.assign(&nemo_log_mel(samples(&chunks[used[i]]), threads)),
                             }
                         });
                     }

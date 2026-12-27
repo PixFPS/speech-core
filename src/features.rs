@@ -42,6 +42,162 @@ pub fn build_mel_filterbank(
     fb
 }
 
+/// The features NVIDIA's speech models were trained on, made exactly as NeMo makes them
+/// (`AudioToMelSpectrogramPreprocessor`): 128 bands of 25 ms every 10 ms.
+struct NemoMel {
+    window: Vec<f32>,
+    /// The first bin and the weights of each band.
+    bands: Vec<(usize, Vec<f32>)>,
+    fft: Arc<dyn rustfft::Fft<f32>>,
+}
+
+impl NemoMel {
+    const BANDS: usize = 128;
+    const FFT: usize = 512;
+    const WINDOW: usize = 400;
+    const HOP: usize = 160;
+    /// So that silence has a logarithm.
+    const GUARD: f32 = 1.0 / (1 << 24) as f32;
+
+    fn new() -> Self {
+        // Both ends of the window are 0.
+        let window = (0..Self::WINDOW).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / (Self::WINDOW - 1) as f32).cos()).collect();
+        // Slaney's scale: straight up to 1000 Hz, logarithmic from there on. Every band has the same area.
+        let (step, above) = (200.0 / 3.0, 6.4f64.ln() / 27.0);
+        let to_hz = |mel: f64| if mel < 15.0 { mel * step } else { 1000.0 * ((mel - 15.0) * above).exp() };
+        let top = 15.0 + 8.0f64.ln() / above; // 8000 Hz
+        let edges: Vec<f64> = (0..Self::BANDS + 2).map(|i| to_hz(top * i as f64 / (Self::BANDS + 1) as f64)).collect();
+        let bands = edges.windows(3).map(|edge| {
+            let weight = |bin: usize| {
+                let hz = bin as f64 * 16_000.0 / Self::FFT as f64;
+                let height = ((hz - edge[0]) / (edge[1] - edge[0])).min((edge[2] - hz) / (edge[2] - edge[1]));
+                (height.max(0.0) * 2.0 / (edge[2] - edge[0])) as f32
+            };
+            let first = (0..=Self::FFT / 2).find(|&bin| weight(bin) > 0.0).unwrap_or(0);
+            (first, (first..=Self::FFT / 2).map(weight).take_while(|&w| w > 0.0).collect())
+        });
+        Self { window, bands: bands.collect(), fft: FftPlanner::new().plan_fft_forward(Self::FFT) }
+    }
+}
+
+/// How many frames `nemo_log_mel` makes of that many samples.
+pub fn nemo_frames(samples: usize) -> usize {
+    samples / NemoMel::HOP
+}
+
+/// NeMo's features of 16 kHz audio, shape (128, frames). Several threads bring the same.
+pub fn nemo_log_mel(audio: &[f32], threads: usize) -> Array2<f32> {
+    static MEL: std::sync::LazyLock<NemoMel> = std::sync::LazyLock::new(NemoMel::new);
+    let mel = &*MEL;
+    let frames = nemo_frames(audio.len());
+    let mut out = Array2::<f32>::zeros((NemoMel::BANDS, frames));
+    // Each sample without most of the one before.
+    let sample = |i: usize| if i == 0 { audio[0] } else { audio[i] - 0.97 * audio[i - 1] };
+    let some_frames = |first: usize, mut out: ndarray::ArrayViewMut2<f32>| {
+        let mut buf = vec![Complex::new(0.0f32, 0.0); NemoMel::FFT];
+        let mut scratch = vec![Complex::new(0.0f32, 0.0); mel.fft.get_inplace_scratch_len()];
+        let mut power = [0.0f32; NemoMel::FFT / 2 + 1];
+        for (i, mut column) in out.axis_iter_mut(ndarray::Axis(1)).enumerate() {
+            // The middle of the window is at the time of the frame. Before and after the audio is silence.
+            let (middle, half) = ((first + i) * NemoMel::HOP, NemoMel::WINDOW / 2);
+            buf.fill(Complex::new(0.0, 0.0));
+            for (j, (value, weight)) in buf.iter_mut().zip(&mel.window).enumerate() {
+                if let Some(at) = (middle + j).checked_sub(half).filter(|&at| at < audio.len()) {
+                    value.re = sample(at) * weight;
+                }
+            }
+            mel.fft.process_with_scratch(&mut buf, &mut scratch);
+            for (power, value) in power.iter_mut().zip(&buf) {
+                *power = value.norm_sqr();
+            }
+            for (out, (start, weights)) in column.iter_mut().zip(&mel.bands) {
+                let sum: f32 = weights.iter().zip(&power[*start..]).map(|(w, p)| w * p).sum();
+                *out = (sum + NemoMel::GUARD).ln();
+            }
+        }
+    };
+    if threads <= 1 || frames == 0 {
+        some_frames(0, out.view_mut());
+    } else {
+        let each = frames.div_ceil(threads);
+        std::thread::scope(|s| {
+            for (n, part) in out.axis_chunks_iter_mut(ndarray::Axis(1), each).enumerate() {
+                let some_frames = &some_frames;
+                s.spawn(move || some_frames(n * each, part));
+            }
+        });
+    }
+    // Each band gets a mean of 0 and a deviation of 1.
+    if frames > 1 {
+        for mut band in out.outer_iter_mut() {
+            let mean = band.sum() / frames as f32;
+            let deviation = (band.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / (frames - 1) as f32).sqrt() + 1e-5;
+            band.mapv_inplace(|v| (v - mean) / deviation);
+        }
+    }
+    out
+}
+
+#[test]
+fn nemo_features_are_the_same_on_any_number_of_threads() {
+    let audio: Vec<f32> = (0..50_000).map(|i| (i as f32 * 0.03).sin() * (i as f32 * 0.0007).cos()).collect();
+    for samples in [0, 100, 16_000, 50_000] {
+        let one = nemo_log_mel(&audio[..samples], 1);
+        assert_eq!(one.ncols(), nemo_frames(samples));
+        assert!([2, 5, 500].iter().all(|&n| nemo_log_mel(&audio[..samples], n) == one), "{samples}");
+    }
+}
+
+/// The formulas of torch.stft, librosa.filters.mel and NeMo's normalize_batch written out, slow and in
+/// 64 bits.
+#[test]
+fn nemo_features_follow_the_formulas() {
+    use std::f64::consts::PI;
+    let mut seed = 7u32;
+    let audio: Vec<f64> = (0..3_300).map(|i| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let noise = seed as f64 / u32::MAX as f64 - 0.5;
+        // Loud, then very quiet.
+        let level = if i < 2_000 { 0.3 } else { 0.0005 };
+        ((level * ((i as f64 * 0.21).sin() + 0.4 * (i as f64 * 1.3).sin() + 0.2 * noise)) as f32) as f64
+    }).collect();
+    let mel_of = |hz: f64| if hz < 1000.0 { 3.0 * hz / 200.0 } else { 15.0 + 27.0 * (hz / 1000.0).ln() / 6.4f64.ln() };
+    let hz_of = |mel: f64| if mel < 15.0 { 200.0 * mel / 3.0 } else { 1000.0 * 6.4f64.powf((mel - 15.0) / 27.0) };
+    let padded: Vec<f64> = (0..256).map(|_| 0.0).chain((0..audio.len()).map(|i| if i == 0 { audio[0] } else { audio[i] - 0.97 * audio[i - 1] })).chain((0..256).map(|_| 0.0)).collect();
+    let frames = audio.len() / 160;
+    let mut want = vec![vec![0.0f64; frames]; 128];
+    for t in 0..frames {
+        let frame: Vec<f64> = (0..512).map(|j| {
+            let window = if (56..456).contains(&j) { 0.5 - 0.5 * (2.0 * PI * (j - 56) as f64 / 399.0).cos() } else { 0.0 };
+            padded[t * 160 + j] * window
+        }).collect();
+        let power: Vec<f64> = (0..257).map(|k| {
+            let part = |f: fn(f64) -> f64| frame.iter().enumerate().map(|(j, v)| v * f(2.0 * PI * (k * j % 512) as f64 / 512.0)).sum::<f64>();
+            part(f64::cos).powi(2) + part(f64::sin).powi(2)
+        }).collect();
+        for (m, want) in want.iter_mut().enumerate() {
+            let edge = |i: usize| hz_of(mel_of(8000.0) * (m + i) as f64 / 129.0);
+            let sum: f64 = power.iter().enumerate().map(|(k, p)| {
+                let hz = k as f64 * 31.25;
+                let (up, down) = ((hz - edge(0)) / (edge(1) - edge(0)), (edge(2) - hz) / (edge(2) - edge(1)));
+                p * up.min(down).max(0.0) * 2.0 / (edge(2) - edge(0))
+            }).sum();
+            want[t] = (sum + 2f64.powi(-24)).ln();
+        }
+    }
+    let audio: Vec<f32> = audio.iter().map(|&v| v as f32).collect();
+    let found = nemo_log_mel(&audio, 1);
+    assert_eq!(found.dim(), (128, 20));
+    for (m, want) in want.iter().enumerate() {
+        let mean = want.iter().sum::<f64>() / frames as f64;
+        let deviation = (want.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (frames - 1) as f64).sqrt() + 1e-5;
+        for (t, v) in want.iter().enumerate() {
+            let want = (v - mean) / deviation;
+            assert!((found[(m, t)] as f64 - want).abs() < 0.002, "band {m}, frame {t}: {} instead of {want}", found[(m, t)]);
+        }
+    }
+}
+
 /// Kaldi-compatible 80-dim Fbank for WeSpeaker (`normalize_samples=0` => scale by 32768,
 /// preemphasis 0.97, 25ms Hamming window, 10ms hop, log mel energy, global-mean subtraction).
 pub fn compute_kaldi_fbank_80(
