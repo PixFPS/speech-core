@@ -133,6 +133,9 @@ impl Session {
                 // By default it tries every way to run a convolution, again for each new size of input.
                 // That took longer than the transcription.
                 let provider = CUDA::default()
+                    // The other way to lay out sound is a little faster for Parakeet, above all with short
+                    // pieces. It rounds differently, so the other models keep what they were tried with.
+                    .with_conv1d_pad_to_nc1d(needs == Needs::NoZeroSizes)
                     .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
                     // Otherwise it takes twice as much memory each time it needs more.
                     .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
