@@ -1,18 +1,14 @@
-//! Parakeet on a graphics card. The card has to prepare for every new size of input, which
-//! takes longer than the work itself. So chunks of about the same length go together, padded to one
-//! of a few widths. The processor makes the features before that and
-//! finds the words after it, on several threads, so that the card doesn't wait for either.
+//! Parakeet on a graphics card. A small batch takes it nearly as long as a big one, and a size it did
+//! not just have even longer. So chunks of about the same length go together, as many as there is room
+//! for. The processor makes the features before that and finds the words after it, on several threads,
+//! so that the card doesn't wait for either.
 use super::*;
 use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Condvar, Mutex, Weak};
 use std::time::Duration;
 
-/// Frames of 10 ms. The last is a chunk of 30 seconds, the longest there is.
-const WIDTHS: [usize; 4] = [752, 1504, 2256, 3008];
-/// How many parts are listened to again together, and the frames they have room for. That takes
-/// 18 ms, and one of them alone 11 ms.
-const PARTS: (usize, usize) = (4, WIDTHS[0]);
-const _: () = assert!(LONGEST_PART + SHORTEST < PARTS.1 * TARGET_SAMPLE_RATE as usize / 100);
+/// Frames of 10 ms in a chunk of 30 seconds, the longest there is, and a few more.
+const LONGEST: usize = 3008;
 
 /// How many chunks one thread looks for words in at the same time. They share the range of the
 /// 8-bit model's numbers, so a word that is a close call can come out differently than on its own.
@@ -21,7 +17,7 @@ const TOGETHER: usize = 8;
 #[derive(Debug, PartialEq)]
 struct Batch {
     width: usize,
-    /// With empty ones, so that the card sees only one size for each width.
+    /// With empty ones, if that keeps the size of the batch before.
     rows: usize,
     /// Which chunks.
     chunks: Vec<usize>,
@@ -83,9 +79,9 @@ impl Encoder {
         let most = longest_at_once(crate::models::gpu_pack::free_memory_mb());
         let ((session, first), longest_at_once) = with_room(most, |n| {
             let mut session = Session::on_cuda(path, threads)?;
-            let (mut feats, mut lengths) = (Array3::<f32>::zeros((n, 128, WIDTHS[3])), vec![WIDTHS[3] as i64; n]);
+            let (mut feats, mut lengths) = (Array3::<f32>::zeros((n, 128, LONGEST)), vec![LONGEST as i64; n]);
             let longest = longest.lock().unwrap_or_else(|e| e.into_inner());
-            let is_real = longest.len() >= n && (WIDTHS[2] + 1..=WIDTHS[3]).contains(&longest[0].ncols());
+            let is_real = longest.len() >= n && (LONGEST * 3 / 4..=LONGEST).contains(&longest[0].ncols());
             if is_real {
                 for ((mut row, length), own) in feats.outer_iter_mut().zip(&mut lengths).zip(longest.iter()) {
                     row.slice_mut(ndarray::s![.., ..own.ncols()]).assign(own);
@@ -108,15 +104,6 @@ impl Encoder {
     /// One that is open already and has run with this many frames.
     pub(super) fn with_one_size(session: Session, width: usize) -> Self {
         Self { session: Mutex::new(session), longest_at_once: 1, only_width: Some(width), works: AtomicBool::new(true), first: Mutex::new(None) }
-    }
-
-    /// The first run with this size. If there is no room, the parts have to see for themselves.
-    fn try_parts(&self) {
-        let (feats, frames) = (Array3::<f32>::zeros((PARTS.0, 128, PARTS.1)), Array1::from_elem(PARTS.0, PARTS.1 as i64));
-        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        if let (Ok(feats), Ok(frames)) = (TensorRef::from_array_view(&feats), TensorRef::from_array_view(&frames)) {
-            let _ = session.run_on_card(ort::inputs!["audio_signal" => feats, "length" => frames]);
-        }
     }
 
     /// `used` is the length of each row that holds something.
@@ -171,8 +158,6 @@ struct Card {
     tracks: std::sync::atomic::AtomicIsize,
     state: Mutex<State>,
     changed: Condvar,
-    /// Somebody waits for it.
-    wanted: AtomicBool,
     small: Arc<SmallModels>,
 }
 
@@ -207,19 +192,13 @@ impl Card {
             tracks: tracks.into(),
             state: Mutex::new(State::Starting),
             changed: Condvar::new(),
-            wanted: AtomicBool::new(false),
             small: Default::default(),
         });
         let tell = Tell(card.clone());
         std::thread::spawn(move || {
             let tell = &tell; // All of it moves here.
             if let Some(encoder) = open(&tell.0.small) {
-                let encoder = Arc::new(encoder);
-                tell.0.started(State::Open(encoder.clone()));
-                // The first batch of a size takes longer. If nobody waits yet, this is the time for it.
-                if !tell.0.wanted.load(Ordering::Relaxed) {
-                    encoder.try_parts();
-                }
+                tell.0.started(State::Open(Arc::new(encoder)));
             }
         });
         card
@@ -298,7 +277,6 @@ impl Ready {
     /// Nothing if the card can't do it, or not within `patience` since it was started. That is what
     /// the second value says.
     pub fn wait(&self, patience: Duration, cancel: &AtomicBool) -> Result<(Option<Arc<Encoder>>, bool)> {
-        self.0.wanted.store(true, Ordering::Relaxed);
         let mut state = self.0.state();
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -370,39 +348,41 @@ fn find_or_start(path: &Path, cfg: &TranscriptionConfig, may_start: bool, tracks
     Some(Ready(card))
 }
 
-/// `frames` is the length of every chunk. The longest come first. `known` is a size (width, rows)
-/// that the card has had before.
-fn plan(frames: &[usize], longest_at_once: usize, mut known: (usize, usize)) -> Vec<Batch> {
-    let mut order: Vec<usize> = (0..frames.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(frames[i]));
-    let mut batches = Vec::new();
-    let mut rest = &order[..];
-    while let Some(&longest) = rest.first() {
-        let width = WIDTHS.into_iter().find(|w| *w >= frames[longest]).unwrap_or(frames[longest]);
-        // The first batch of a size takes about twice as long. So the last few use the size before.
-        if rest.len() > known.1 || width > known.0 {
-            known = (width, (longest_at_once * WIDTHS[3] / width).max(1));
-        }
-        let (width, rows) = known;
-        let (batch, others) = rest.split_at(rows.min(rest.len()));
-        batches.push(Batch { width, rows, chunks: batch.to_vec() });
-        rest = others;
-    }
-    batches
+/// The card's time for a batch of this size, in milliseconds. One it did not just have takes longer,
+/// and never less than about 50, whether it is 4 rows or 32. Measured on an RTX 5070 Ti.
+fn cost((rows, width): (usize, usize), is_new: bool) -> f64 {
+    let known = 7.0 + 0.00355 * (rows * width) as f64;
+    if is_new { known.max(46.0) + 9.0 } else { known }
 }
 
-/// The same for parts that are listened to again. Every size is new to the card anyway, so each batch
-/// is only as wide as its longest part, and full.
-fn plan_parts(frames: &[usize], longest_at_once: usize) -> Vec<Batch> {
+/// Which pieces go to the card together, by their lengths in frames: the way that takes it the least
+/// time. The longest come first. `known` is a size (rows, width) that the card has just had.
+fn plan(frames: &[usize], longest_at_once: usize, known: Option<(usize, usize)>) -> Vec<Batch> {
     let mut order: Vec<usize> = (0..frames.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(frames[i]));
-    let mut batches = Vec::new();
-    let mut rest = &order[..];
-    while let Some(&longest) = rest.first() {
-        let width = frames[longest].next_multiple_of(32);
-        let (batch, others) = rest.split_at((longest_at_once * WIDTHS[3] / width).clamp(1, rest.len()));
-        batches.push(Batch { width, rows: batch.len(), chunks: batch.to_vec() });
-        rest = others;
+    // From the end: the time for all from this one on, and the size and number of the next batches.
+    let mut best = vec![(0.0, (0, 0), 0); order.len() + 1];
+    for from in (0..order.len()).rev() {
+        let width = frames[order[from]].next_multiple_of(32);
+        let left = order.len() - from;
+        let mut sizes = vec![(((longest_at_once * LONGEST / width).clamp(1, left), width), true)];
+        sizes.extend(known.filter(|known| from == 0 && known.1 >= width).map(|known| (known, false)));
+        best[from].0 = f64::INFINITY;
+        for (size, is_new) in sizes {
+            for count in 1..=left.div_ceil(size.0) {
+                let time = cost(size, is_new) + (count - 1) as f64 * cost(size, false) + best[(from + count * size.0).min(order.len())].0;
+                if time < best[from].0 {
+                    best[from] = (time, size, count);
+                }
+            }
+        }
+    }
+    let (mut batches, mut from) = (Vec::new(), 0);
+    while from < order.len() {
+        let (_, (rows, width), count) = best[from];
+        let own = &order[from..(from + count * rows).min(order.len())];
+        batches.extend(own.chunks(rows).map(|chunks| Batch { width, rows, chunks: chunks.to_vec() }));
+        from += own.len();
     }
     batches
 }
@@ -540,7 +520,7 @@ fn gather(audio: &[f32], (longest_at_once, only_width): (usize, Option<usize>), 
         let frames: Vec<usize> = parts.iter().map(|part| mel_frames(part.sound.end_sample - part.sound.start_sample)).collect();
         let batches = match only_width {
             Some(width) => (0..parts.len()).map(|i| Batch { width, rows: 1, chunks: vec![i] }).collect(),
-            None => plan_parts(&frames, longest_at_once),
+            None => plan(&frames, longest_at_once, None),
         };
         if std::env::var_os("SPEECH_TIMING").is_some() {
             eprintln!("[TIMING] parakeet: {} batches with parts to listen to again", batches.len());
@@ -604,7 +584,7 @@ fn listen_together<M: Models>(
     // The one it was started with.
     let batches = match only_width {
         Some(width) => (0..frames.len()).map(|i| Batch { width, rows: 1, chunks: vec![i] }).collect(),
-        None => plan(&frames, longest_at_once, (WIDTHS[3], longest_at_once)),
+        None => plan(&frames, longest_at_once, Some((longest_at_once, LONGEST))),
     };
     let (total, threads) = (used.len(), crate::compute::max_threads());
     let (next, progress) = (std::sync::atomic::AtomicUsize::new(0), Progress::default());
@@ -840,22 +820,25 @@ fn the_processor_gets_nothing_empty() {
 fn every_chunk_is_in_one_batch_it_fits_in() {
     let frames: Vec<usize> = (0..200).map(|i| (i * 7919) % 2990 + 12).collect();
     for at_once in [1, 2, 4] {
-        let batches = plan(&frames, at_once, (WIDTHS[3], at_once));
-        let mut seen: Vec<_> = batches.iter().flat_map(|b| b.chunks.clone()).collect();
-        seen.sort();
-        assert_eq!(seen, (0..200).collect::<Vec<_>>());
-        for b in &batches {
-            assert!(b.chunks.iter().all(|&i| frames[i] <= b.width), "{b:?}");
-            assert!(b.chunks.len() <= b.rows && b.rows * b.width <= at_once * WIDTHS[3], "{b:?}");
-            assert!(batches.iter().all(|other| other.width != b.width || other.rows == b.rows), "one size for each width");
+        for known in [None, Some((at_once, LONGEST))] {
+            let batches = plan(&frames, at_once, known);
+            let mut seen: Vec<_> = batches.iter().flat_map(|b| b.chunks.clone()).collect();
+            seen.sort();
+            assert_eq!(seen, (0..200).collect::<Vec<_>>());
+            for b in &batches {
+                assert!(b.chunks.iter().all(|&i| frames[i] <= b.width), "{b:?}");
+                assert!(b.chunks.len() <= b.rows && b.rows * b.width <= at_once * LONGEST, "{b:?}");
+            }
+            let filled = frames.iter().sum::<usize>() as f64 / batches.iter().map(|b| b.rows * b.width).sum::<usize>() as f64;
+            assert!(filled > 0.8, "{at_once}: {filled}");
         }
     }
-    assert_eq!(plan(&[3500], 1, (3008, 1)), [Batch { width: 3500, rows: 1, chunks: vec![0] }], "longer than any chunk should be");
-    let short_last = [vec![2900; 8], vec![700; 3]].concat();
-    assert_eq!(plan(&short_last, 4, (3008, 4)).iter().map(|b| (b.width, b.rows, b.chunks.len())).collect::<Vec<_>>(), [(3008, 4, 4), (3008, 4, 4), (3008, 4, 3)]);
-    assert_eq!(plan(&[700; 5], 4, (3008, 4)), [Batch { width: 752, rows: 16, chunks: (0..5).collect() }]);
-    assert_eq!(plan(&[502; 4], 4, (3008, 4)), [Batch { width: 3008, rows: 4, chunks: (0..4).collect() }], "a new size for so few would take longer");
-    assert!(plan(&[], 8, (3008, 8)).is_empty());
+    let sizes = |frames: &[usize], known| plan(frames, 4, known).iter().map(|b| (b.rows, b.width, b.chunks.len())).collect::<Vec<_>>();
+    let known = Some((4, LONGEST));
+    assert_eq!(sizes(&[3500], known), [(1, 3520, 1)], "longer than any chunk should be");
+    assert_eq!(sizes(&[vec![2900; 8], vec![700; 3]].concat(), known), [(4, LONGEST, 4), (4, LONGEST, 4), (4, LONGEST, 3)], "a new size for so few would take longer");
+    assert_eq!(sizes(&[700; 40], known), [(17, 704, 17), (17, 704, 17), (17, 704, 6)]);
+    assert!(plan(&[], 4, known).is_empty());
 }
 
 #[test]
