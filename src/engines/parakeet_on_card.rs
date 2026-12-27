@@ -464,16 +464,14 @@ impl Models for Parakeet<'_> {
     }
 }
 
-/// Takes the parts to listen to again, for each place once. It closes when all are decoded.
-type Again = Sender<(usize, Vec<Piece>)>;
+/// Takes the parts to listen to again. It closes when all are decoded.
+type Again = Sender<Vec<Piece>>;
 
 /// What one thread looks for words in: some rows of a batch, and the pieces they hold.
 struct ToDecode<E> {
     all: Arc<E>,
     rows: std::ops::Range<usize>,
     pieces: Vec<Piece>,
-    /// Its place among the others.
-    place: usize,
     again: Again,
 }
 
@@ -482,7 +480,6 @@ struct Group {
     pieces: Vec<Piece>,
     used: Vec<usize>,
     feats: Array3<f32>,
-    place: usize,
     again: Again,
 }
 
@@ -504,14 +501,15 @@ impl Progress {
 
 /// Puts the parts that `found` brings into groups and makes their features, round after round. It
 /// waits for all parts of a round: the card takes nearly as long for a few short ones as for many.
-fn gather(audio: &[f32], (longest_at_once, only_width): (usize, Option<usize>), mut found: std::sync::mpsc::Receiver<(usize, Vec<Piece>)>, groups: SyncSender<Group>, progress: &Progress) {
+fn gather(audio: &[f32], (longest_at_once, only_width): (usize, Option<usize>), mut found: std::sync::mpsc::Receiver<Vec<Piece>>, groups: SyncSender<Group>, progress: &Progress) {
     let mut allowance = Allowance::default();
     let makers = (crate::compute::max_threads() / 2).max(1);
     loop {
         let (again, next) = channel();
-        // By their place, whoever is done first. So the same recording gives the same words each time.
-        let all: std::collections::BTreeMap<usize, Vec<Piece>> = found.iter().collect();
-        let mut parts: Vec<Piece> = all.into_values().flatten().collect();
+        let mut parts: Vec<Piece> = found.iter().flatten().collect();
+        // In the order the processor takes them, whoever is done first. So the same recording gives the
+        // same words each time and everywhere.
+        parts.sort_by_key(|part| (part.chunk, part.sound.start_sample));
         parts.retain(|part| allowance.allows(part));
         if parts.is_empty() {
             return;
@@ -525,7 +523,6 @@ fn gather(audio: &[f32], (longest_at_once, only_width): (usize, Option<usize>), 
         if std::env::var_os("SPEECH_TIMING").is_some() {
             eprintln!("[TIMING] parakeet: {} batches with parts to listen to again", batches.len());
         }
-        let mut place = 0;
         for batch in batches {
             let pieces: Vec<Piece> = batch.chunks.iter().map(|&i| parts[i]).collect();
             let mut feats = Array3::zeros((batch.rows, 128, batch.width));
@@ -539,10 +536,8 @@ fn gather(audio: &[f32], (longest_at_once, only_width): (usize, Option<usize>), 
                 }
             });
             let used = batch.chunks.iter().map(|&i| frames[i]).collect();
-            let first = place;
-            place += pieces.len().div_ceil(TOGETHER);
             // Nobody takes it when the job was canceled or failed.
-            if groups.send(Group { pieces, used, feats, place: first, again: again.clone() }).is_err() {
+            if groups.send(Group { pieces, used, feats, again: again.clone() }).is_err() {
                 return;
             }
         }
@@ -631,7 +626,7 @@ fn listen_together<M: Models>(
 
         let card = s.spawn(move || -> Result<()> {
             let (started, mut busy) = (std::time::Instant::now(), Duration::ZERO);
-            let mut run = |feats: Array3<f32>, used: Vec<usize>, pieces: Vec<Piece>, place: usize, again: &Again| -> Result<bool> {
+            let mut run = |feats: Array3<f32>, used: Vec<usize>, pieces: Vec<Piece>, again: &Again| -> Result<bool> {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(anyhow!("Transcription canceled"));
                 }
@@ -641,20 +636,19 @@ fn listen_together<M: Models>(
                 // Nobody takes them after a failure. The decoders say why.
                 Ok(pieces.chunks(TOGETHER).enumerate().all(|(n, pieces)| {
                     let first = n * TOGETHER;
-                    encoded.send(ToDecode { all: all.clone(), rows: first..first + pieces.len(), pieces: pieces.to_vec(), place: place + n, again: again.clone() }).is_ok()
+                    encoded.send(ToDecode { all: all.clone(), rows: first..first + pieces.len(), pieces: pieces.to_vec(), again: again.clone() }).is_ok()
                 }))
             };
             for (n, feats) in to_encode {
                 let own = &batches[n].chunks;
                 let pieces = own.iter().map(|&i| Piece { chunk: used[i], sound: chunks[used[i]], before: 0 }).collect();
-                let place = batches[..n].iter().map(|b| b.chunks.len().div_ceil(TOGETHER)).sum();
-                if !run(feats, own.iter().map(|&i| frames[i]).collect(), pieces, place, &again)? {
+                if !run(feats, own.iter().map(|&i| frames[i]).collect(), pieces, &again)? {
                     return Ok(());
                 }
             }
             drop(again);
-            for Group { pieces, used, feats, place, again } in to_hear_again {
-                if !run(feats, used, pieces, place, &again)? {
+            for Group { pieces, used, feats, again } in to_hear_again {
+                if !run(feats, used, pieces, &again)? {
                     return Ok(());
                 }
             }
@@ -670,13 +664,13 @@ fn listen_together<M: Models>(
                 let mut decoder = models.open()?;
                 let mut found = Vec::new();
                 loop {
-                    let Ok(ToDecode { all, rows, pieces, place, again }) = to_decode.lock().unwrap_or_else(|e| e.into_inner()).recv() else { break };
+                    let Ok(ToDecode { all, rows, pieces, again }) = to_decode.lock().unwrap_or_else(|e| e.into_inner()).recv() else { break };
                     let emitted = models.decode(&mut decoder, &all, rows)?;
                     let parts: Vec<Piece> = pieces.iter().zip(&emitted).flat_map(|(piece, tokens)| unheard(search, piece, tokens)).collect();
                     let is_part = pieces[0].before > 0;
                     if is_part { &progress.parts[1] } else { &progress.chunks }.fetch_add(pieces.len(), Ordering::Relaxed);
                     // Nobody takes them when the job was canceled or failed.
-                    let _ = again.send((place, parts));
+                    let _ = again.send(parts);
                     found.extend(pieces.into_iter().zip(emitted));
                 }
                 models.close(decoder);
@@ -794,6 +788,48 @@ fn the_card_listens_again_and_always_ends() {
         assert!(run(None, isize::MAX, n, false).unwrap_err().to_string().contains("no words"), "{n}");
     }
     assert!(run(None, isize::MAX, isize::MAX, true).is_err(), "canceled");
+}
+
+/// Even where a chunk has more parts than are allowed, and the card gets them in another order.
+#[test]
+fn the_card_hears_the_same_as_one_chunk_after_another() {
+    /// Hears one word in anything up to 3 seconds, where depends on the length, and nothing in longer ones.
+    struct Deaf;
+    fn words(frames: usize) -> Tokens {
+        if frames > 300 { Vec::new() } else { vec![(frames % 7, 0)] }
+    }
+    impl Models for Deaf {
+        type Encoded = Vec<usize>;
+        type Decoder = ();
+        fn encode(&self, _: &Array3<f32>, used: &[usize]) -> Result<Vec<usize>> {
+            Ok(used.to_vec())
+        }
+        fn open(&self) -> Result<()> {
+            Ok(())
+        }
+        fn decode(&self, _: &mut (), all: &Vec<usize>, rows: std::ops::Range<usize>) -> Result<Vec<Tokens>> {
+            Ok(all[rows].iter().map(|&n| words(n)).collect())
+        }
+    }
+    let sr = TARGET_SAMPLE_RATE as usize;
+    // Loud here and quiet there, so that the parts are not all of one length.
+    let audio: Vec<f32> = (0..200 * sr).map(|i| ((i / 4_000 * 7919) % 101) as f32 / 101.0).collect();
+    let chunks: Vec<_> = [(0, 30), (31, 60), (61, 83), (90, 120), (121, 149), (160, 190)]
+        .map(|(from, to)| SpeechChunk { start_sample: from * sr, end_sample: to * sr }).to_vec();
+    let vocab = ["\u{2581}word".to_string()];
+    let search = Search { audio: &audio, probs: &[], vocab: &vocab, rounds: ROUNDS };
+    let mut most = 0;
+    let alone: Vec<_> = chunks.iter().filter_map(|chunk| {
+        let mut count = 0;
+        let heard = listen_until_heard(&search, chunk, |sound| { count += 1; Ok(words(nemo_frames(sound.end_sample - sound.start_sample))) }).unwrap();
+        most = most.max(count);
+        to_segment(heard, &vocab, chunk)
+    }).collect();
+    assert_eq!(most, 1 + Allowance::MOST, "the limit counts");
+    for (at_once, only_width) in [(4, None), (1, None), (4, Some(3001))] {
+        let together = listen_together(&search, &chunks, &Deaf, (at_once, only_width), &HashMap::new(), &false.into(), &mut |_, _| {}).unwrap();
+        assert_eq!(format!("{together:?}"), format!("{alone:?}"), "{at_once} {only_width:?}");
+    }
 }
 
 #[test]
