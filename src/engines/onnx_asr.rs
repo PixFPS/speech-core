@@ -535,6 +535,10 @@ fn to_segment(emitted: Tokens, vocab: &[String], chunk: &SpeechChunk) -> Option<
     (!text.is_empty()).then(|| AsrSegment { start: chunk.start_secs(), end: chunk.end_secs(), text, words })
 }
 
+/// How much speech an encoder on the processor hears in the time that opening it completely takes
+/// longer. Measured with 10 threads: 1.25 s, and 7.4 ms for each second.
+const SHORT_JOB: usize = 150 * TARGET_SAMPLE_RATE as usize;
+
 /// NVIDIA Parakeet TDT 0.6B v2 ONNX inference (NeMo 128-mel log-filterbank + FastConformer + TDT decoder).
 pub fn transcribe_parakeet<F>(
     audio_16k: &[f32],
@@ -613,6 +617,9 @@ where
         1
     };
     let enc_threads = (cfg.cpu_threads / n_workers).max(1);
+    // Also when a card takes over soon.
+    let speech: usize = chunks.iter().map(|c| c.end_sample - c.start_sample).sum();
+    let is_short = use_fp16 && (on_card || late.is_some() || speech / n_workers < SHORT_JOB);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     // Chunks the processor is done with, and how many the card is, as the bits of a fraction.
     let (done_count, done_on_card) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicU32::new(0));
@@ -628,7 +635,7 @@ where
     });
     let card_works = AtomicBool::new(false);
     let work = || -> Result<Vec<(usize, AsrSegment)>> {
-        let mut encoder = Session::without_zero_sizes(&enc_path, enc_threads, false)?;
+        let mut encoder = if is_short { Session::soon_open(&enc_path, enc_threads) } else { Session::without_zero_sizes(&enc_path, enc_threads, false) }?;
         let mut decoder_joint =
             create_ort_session(&model_dir.join("decoder_joint-model.int8.onnx"), 1, false)?;
         let mut local_segments = Vec::new();

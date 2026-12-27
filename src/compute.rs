@@ -60,6 +60,8 @@ enum Needs {
     NoZeroSizes,
     /// Fails on DirectML, or is slower there than on the processor.
     Nvidia,
+    /// See [`Session::soon_open`].
+    SoonOpen,
 }
 
 /// Where the next session for this model will run: "CUDA", "DirectML" or "CPU".
@@ -152,6 +154,10 @@ impl Session {
                     .with_execution_providers([provider])
                     .map_err(|e| anyhow::anyhow!("{e}"))?
             }
+            // All but the last step, which turns the weights of a 16-bit model into 32 bits.
+            GpuBackend::Cpu if needs == Needs::SoonOpen => builder
+                .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
             GpuBackend::Cpu => builder,
         };
         if backend == GpuBackend::DirectMl && needs == Needs::NoZeroSizes {
@@ -223,6 +229,12 @@ impl Session {
     /// DirectML can't run or runs slower than the processor does.
     pub fn on_nvidia(path: &Path, threads: usize, gpu: bool) -> Result<Self> {
         Self::make(path, threads, gpu, Needs::Nvidia)
+    }
+
+    /// A 16-bit model on the processor, for a short job: it is open in less than half the time, but
+    /// then takes a third longer for each run.
+    pub fn soon_open(path: &Path, threads: usize) -> Result<Self> {
+        Self::make(path, threads, false, Needs::SoonOpen)
     }
 
     /// Only on CUDA. An error if it can't be opened there.
