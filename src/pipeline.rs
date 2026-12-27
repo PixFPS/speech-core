@@ -224,7 +224,10 @@ pub fn process_track(
         (out, None)
     };
 
-    crate::engines::track_is_recognized();
+    // Another job may have the card, if this track can't have used it.
+    if cfg.use_gpu && cfg.backend == crate::models::AsrBackend::ParakeetOnnx {
+        crate::engines::track_is_recognized();
+    }
 
     let words: Vec<WordTiming> = out
         .segments
