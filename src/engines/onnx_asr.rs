@@ -579,13 +579,16 @@ where
             OPENING.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    let may_open = !cancel.load(Ordering::Relaxed) && OPENING.load(Ordering::Relaxed) == 0;
-    let alone = may_open && is_long && prepared.is_none() && ahead.is_none() && crate::compute::expected_backend(&enc_path, cfg.use_gpu) == "CPU";
-    let mut opening: Vec<_> = (0..if alone { max_w } else { 0 })
-        .map(|_| {
+    // Nor in digital silence. Any other recording shows with its first samples that it isn't.
+    let may_hold_speech = || !cancel.load(Ordering::Relaxed) && audio_16k.iter().any(|&s| s != 0.0);
+    let alone = is_long && prepared.is_none() && ahead.is_none() && crate::compute::expected_backend(&enc_path, cfg.use_gpu) == "CPU";
+    // All places at once, so that two jobs can't both find them free.
+    let is_mine = alone && may_hold_speech() && OPENING.compare_exchange(0, max_w, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    let places: Vec<_> = (0..if is_mine { max_w } else { 0 }).map(|_| Opened).collect();
+    let mut opening: Vec<_> = places
+        .into_iter()
+        .map(|opened| {
             let (path, threads) = (enc_path.clone(), (cfg.cpu_threads / max_w).max(1));
-            OPENING.fetch_add(1, Ordering::Relaxed);
-            let opened = Opened;
             std::thread::spawn(move || {
                 let _opened = opened;
                 Session::without_zero_sizes(&path, threads, false)
